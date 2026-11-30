@@ -93,10 +93,54 @@ class TopAccountLongTest(unittest.TestCase):
         def incomplete(*args, **kwargs):
             return self.market(*args, **kwargs)[:-1]
 
-        for market in (rising, incomplete):
+        for market, expected in ((rising, "拉取成功，但多空比降幅不足"),
+                                 (incomplete, "只返回 29 条，需要 30 条")):
             with self.subTest(market=market.__name__):
                 signals, request = self.evaluate(market)
-                self.assertIn("多空比", signals[0].reject_reason)
+                self.assertIn(expected, signals[0].reject_reason)
+                self.assertEqual(request.call_count, 1)
+
+    def test_ratio_request_failure_reports_specific_error(self):
+        self.enable()
+        for error, expected in (
+            (TimeoutError(), "请求超时"),
+            (server.urllib.error.HTTPError("", 429, "", {}, None), "HTTP 429"),
+            (server.urllib.error.URLError("unreachable"), "网络连接异常"),
+            (server.json.JSONDecodeError("invalid", "", 0), "返回的不是有效 JSON"),
+        ):
+            with self.subTest(error=type(error).__name__):
+                signals, request = self.evaluate(error)
+                self.assertIn(expected, signals[0].reject_reason)
+                self.assertEqual(request.call_count, 1)
+
+    def test_ratio_response_reports_bad_data(self):
+        self.enable()
+        for malformed, expected in (
+            (None, "返回格式错误"),
+            ([], "返回 0 条"),
+            ("invalid ratio", "多空比字段无效"),
+            ("invalid timestamp", "时间戳字段无效"),
+            ("duplicate timestamp", "时间戳重复"),
+            ("zero baseline", "没有正数基准"),
+        ):
+            with self.subTest(malformed=malformed):
+                def market(*args, **kwargs):
+                    rows = self.market(*args, **kwargs)
+                    if not isinstance(malformed, str):
+                        return malformed
+                    if malformed == "invalid ratio":
+                        rows[0].pop("longShortRatio")
+                    elif malformed == "invalid timestamp":
+                        rows[0]["timestamp"] = "unknown"
+                    elif malformed == "duplicate timestamp":
+                        rows[0]["timestamp"] = rows[1]["timestamp"]
+                    else:
+                        for row in rows[1:]:
+                            row["longShortRatio"] = "0"
+                    return rows
+
+                signals, request = self.evaluate(market)
+                self.assertIn(expected, signals[0].reject_reason)
                 self.assertEqual(request.call_count, 1)
 
     def test_closed_green_bar_does_not_pass_live_condition(self):
@@ -172,6 +216,9 @@ class TopAccountLongTest(unittest.TestCase):
         self.bot.update_settings({"top_account_long_min_drop_pct": "49"})
         signals, request = self.evaluate()
         self.assertIn("多空比降幅不足", signals[0].reject_reason)
+        self.assertIn("48.40%", signals[0].reject_reason)
+        self.assertIn("49%", signals[0].reject_reason)
+        self.assertEqual(signals[0].decision_summary, signals[0].reject_reason)
         self.assertEqual(request.call_count, 1)
 
         def exactly_thirty(base, path, params, timeout):
@@ -200,7 +247,10 @@ class TopAccountLongTest(unittest.TestCase):
                 row["timestamp"] -= 300_000
             return rows
 
-        self.assertIn("过期", self.evaluate(stale)[0][0].analyzer_reason)
+        signals, request = self.evaluate(stale)
+        self.assertIn("过期", signals[0].reject_reason)
+        self.assertIn("已过去", signals[0].reject_reason)
+        self.assertEqual(request.call_count, 1)
 
     def test_execution_settings_inherit_then_save_independently(self):
         self.bot.config_path.write_text(

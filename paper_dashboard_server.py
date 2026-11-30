@@ -3944,28 +3944,65 @@ class PaperBot:
     def top_account_ratio_check(
         self, symbol: str, threshold: float, bypass_threshold: float,
     ) -> tuple[bool, bool, str, float]:
+        label = "5m 大户账户多空比"
         try:
             rows = http_get_json_once(self.config["market_base_url"], "/futures/data/topLongShortAccountRatio",
                                       {"symbol": symbol, "period": "5m", "limit": 30}, timeout=2.5)
-            series = sorted((int(row["timestamp"]), fnum(row["longShortRatio"], -1)) for row in rows)
-            now_ms = int(utc_now().timestamp() * 1000)
-            if (len(series) != 30 or len({stamp for stamp, _ in series}) != 30
-                    or any(value < 0 for _, value in series)
-                    or not 0 <= now_ms - series[-1][0] < 300_000):
-                raise ValueError("invalid or stale ratio history")
-        except (RuntimeError, OSError, ValueError, TypeError, KeyError):
-            return False, False, "5m 大户账户多空比数据不足或过期", 0.0
+        except urllib.error.HTTPError as exc:
+            hint = "（请求过于频繁）" if exc.code == 429 else ""
+            return False, False, f"{label}拉取失败：币安返回 HTTP {exc.code}{hint}", 0.0
+        except (TimeoutError, urllib.error.URLError) as exc:
+            cause = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+            reason = "请求超时" if isinstance(cause, TimeoutError) else "网络连接异常"
+            return False, False, f"{label}拉取失败：{reason}", 0.0
+        except (json.JSONDecodeError, UnicodeError):
+            return False, False, f"{label}数据不可用：接口返回的不是有效 JSON", 0.0
+        except (RuntimeError, OSError, http.client.HTTPException, ValueError, TypeError, KeyError) as exc:
+            return False, False, f"{label}拉取失败：{type(exc).__name__}", 0.0
+
+        if not isinstance(rows, list):
+            code = rows.get("code") if isinstance(rows, dict) else None
+            if isinstance(code, int) and code < 0:
+                return False, False, f"{label}拉取失败：币安接口错误码 {code}", 0.0
+            return False, False, f"{label}数据不可用：返回格式错误，预期为列表", 0.0
+        if len(rows) != 30:
+            actual_count = f"只返回 {len(rows)} 条" if len(rows) < 30 else f"返回 {len(rows)} 条"
+            return False, False, f"{label}数据条数不符：{actual_count}，需要 30 条", 0.0
+
+        series = []
+        for index, row in enumerate(rows, start=1):
+            if not isinstance(row, dict):
+                return False, False, f"{label}数据不可用：返回的第 {index} 条记录格式错误", 0.0
+            try:
+                stamp = int(row["timestamp"])
+                if stamp <= 0:
+                    raise ValueError("nonpositive timestamp")
+            except (KeyError, TypeError, ValueError, OverflowError):
+                return False, False, f"{label}数据不可用：返回的第 {index} 条时间戳字段无效", 0.0
+            ratio = fnum(row.get("longShortRatio"), -1)
+            if ratio < 0:
+                return False, False, f"{label}数据不可用：返回的第 {index} 条多空比字段无效", 0.0
+            series.append((stamp, ratio))
+        if len({stamp for stamp, _ in series}) != 30:
+            return False, False, f"{label}数据不可用：时间戳重复", 0.0
+        series.sort()
+        age_ms = int(utc_now().timestamp() * 1000) - series[-1][0]
+        if age_ms < 0:
+            return False, False, f"{label}数据不可用：最新时间戳晚于服务器时间 {abs(age_ms) / 1000:g} 秒", 0.0
+        if age_ms >= 300_000:
+            return False, False, f"{label}数据已过期：最新一条距今已过去 {age_ms / 1000:g} 秒，须小于 300 秒", 0.0
 
         latest = series[-1][1]
         # With a nonnegative latest ratio, the highest positive baseline gives the largest percentage drop.
         peak = Decimal(str(max(value for _, value in series[:-1])))
         if peak <= 0:
-            return False, False, "5m 大户账户多空比前29条没有正数基准，无法计算降幅", latest
+            return False, False, f"{label}拉取成功，但前 29 条没有正数基准，无法计算降幅", latest
         drop_times_100 = (peak - Decimal(str(latest))) * 100
         drop_pct = drop_times_100 / peak
-        detail = (f"5m 大户账户多空比：前29条最高 {peak:g} → 最新 {latest:g}，"
-                  f"降幅 {drop_pct:.2f}% / 门槛 > {threshold:g}%")
         passed = drop_times_100 > peak * Decimal(str(threshold))
+        outcome = "拉取成功，降幅达标" if passed else "拉取成功，但多空比降幅不足"
+        detail = (f"{label}{outcome}：前 29 条最高 {peak:g} → 最新 {latest:g}，"
+                  f"降幅 {drop_pct:.2f}%，需 > {threshold:g}%")
         bypass = passed and drop_times_100 > peak * Decimal(str(bypass_threshold))
         return passed, bypass, detail, latest
 
@@ -4021,7 +4058,9 @@ class PaperBot:
             direction = "5m 大户账户比转弱 / 实时K线上涨"
             trigger = "5m 大户账户多空比下降，实时K线上涨"
             if not ratio_pass:
-                reject = "大户账户多空比降幅不足或数据不可用"
+                reject = ratio_detail
+                direction = "5m 大户账户多空比未通过"
+                trigger = ""
             elif bypass_kline:
                 direction = "大户账户多空比大幅下降"
                 trigger = f"5m 大户账户多空比降幅超过 {bypass_threshold:g}%，跳过实时K线"
