@@ -406,6 +406,31 @@
               老币反弹确认分阈值
               <input name="old_rebound_short_confirm_min_score" type="number" min="0" max="10" step="0.1" />
             </label>
+            <h3 class="settings-subsection">妖币多空比策略</h3>
+            <label class="settings-check">
+              <input name="top_account_long_enabled" type="checkbox" />
+              <span>启用妖币多空比做多</span>
+            </label>
+            <label title="以历史多空比为基准计算降幅，超过设定百分比才通过。">
+              大户账户多空比降幅门槛 (%)
+              <input name="top_account_long_min_drop_pct" type="number" min="0" step="any" />
+            </label>
+            <label title="先通过最低降幅门槛；任一周期降幅超过此值，就跳过5m和15m实时K线检查。">
+              跳过实时 K 线的降幅门槛 (%)
+              <input name="top_account_long_bypass_kline_drop_pct" type="number" min="0" step="any" />
+            </label>
+            <label>
+              妖币 24h 涨幅下限 (%)
+              <input name="top_account_long_min_24h_pct" type="number" step="any" />
+            </label>
+            <label>
+              妖币 24h 涨幅上限 (%)
+              <input name="top_account_long_max_24h_pct" type="number" step="any" />
+            </label>
+            <label>
+              妖币 24h 最低成交额 (U)
+              <input name="top_account_long_min_quote_volume_usdt" type="number" min="0" step="any" />
+            </label>
             <h3 class="settings-subsection">禁止开仓名单</h3>
             <label class="settings-wide">
               禁止开仓币种

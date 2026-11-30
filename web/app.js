@@ -928,6 +928,9 @@ function renderCooldowns(rows) {
 
 function candidateModeBadge(row) {
   const mode = String(row.signal_mode || "strong_momentum");
+  if (mode === "top_account_long") {
+    return { text: "妖币多空比策略", className: "mode-pre-start" };
+  }
   if (mode === "tradfi_us_equity") {
     return { text: "股票 TradFi", className: "mode-tradfi" };
   }
@@ -959,6 +962,9 @@ function candidateConfirmThreshold(row) {
 }
 
 function candidateConfirmDisplay(row) {
+  if (row.signal_mode === "top_account_long") {
+    return { text: "—", passed: false, title: "此策略不使用确认分" };
+  }
   const value = Number(row.analyzer_confidence_pct || 0);
   const threshold = candidateConfirmThreshold(row);
   return {
@@ -970,6 +976,9 @@ function candidateConfirmDisplay(row) {
 
 function candidatePrimaryScore(row) {
   const mode = String(row.signal_mode || "strong_momentum");
+  if (mode === "top_account_long") {
+    return { text: "—", title: "此策略不使用系统分" };
+  }
   const systemScore = Number(row.score || 0);
   const confirmScore = Number(row.analyzer_confidence_pct || 0) / 10;
   if (mode === "tradfi_us_equity") {
