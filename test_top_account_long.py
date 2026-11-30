@@ -66,6 +66,35 @@ class TopAccountLongTest(unittest.TestCase):
         self.bot.update_settings({key: "70"})
         self.assertNotIn(key, self.bot.config)
 
+    def test_configured_ratio_history_count_is_saved_and_used(self):
+        self.enable()
+        key = "top_account_long_ratio_limit"
+        self.bot.update_settings({key: "2"})
+        self.bot.config = self.bot.load_config()
+        self.assertEqual(self.bot.config.get(key), 2)
+
+        rows = [
+            {"timestamp": self.now - 300_000, "longShortRatio": "4"},
+            {"timestamp": self.now, "longShortRatio": "2"},
+        ]
+        signals, request = self.evaluate(lambda *args, **kwargs: rows)
+        self.assertEqual(request.call_args.args[2], {"symbol": "FIGHTUSDT", "period": "5m", "limit": 2})
+        self.assertEqual(signals[0].reject_reason, "")
+        self.assertIn("前 1 条最高", signals[0].analyzer_reason)
+        self.assertIn("50.00%", signals[0].analyzer_reason)
+
+        signals, _ = self.evaluate(lambda *args, **kwargs: rows[1:])
+        self.assertIn("只返回 1 条，需要 2 条", signals[0].reject_reason)
+
+    def test_ratio_history_count_requires_at_least_two_whole_rows(self):
+        key = "top_account_long_ratio_limit"
+        for invalid in ("1", "2.5", "nan", True):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "拉取条数"):
+                self.bot.update_settings({key: invalid})
+
+        self.bot.config_path.write_text('{"top_account_long_ratio_limit": 1}', encoding="utf-8")
+        self.assertEqual(self.bot.load_config().get(key), 30)
+
     def test_ratio_rise_or_missing_history_does_not_fetch_candles(self):
         self.enable()
 

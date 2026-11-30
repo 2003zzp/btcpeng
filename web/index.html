@@ -428,7 +428,11 @@
               <input name="top_account_long_enabled" type="checkbox" />
               <span>启用妖币多空比做多</span>
             </label>
-            <label title="以5m大户账户多空比前29条最高值为基准计算降幅，超过设定百分比才通过。">
+            <label>
+              5m 大户账户多空比拉取条数
+              <input name="top_account_long_ratio_limit" type="number" min="2" step="1" />
+            </label>
+            <label title="以所拉取数据中除最新一条外的最高值为基准计算降幅，超过设定百分比才通过。">
               大户账户多空比降幅门槛 (%)
               <input name="top_account_long_min_drop_pct" type="number" min="0" step="any" />
             </label>

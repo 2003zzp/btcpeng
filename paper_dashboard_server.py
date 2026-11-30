@@ -96,6 +96,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "old_rebound_whitelist_symbols": [],
     "pre_start_long_enabled": False,
     "top_account_long_enabled": False,
+    "top_account_long_ratio_limit": 30,
     "top_account_long_min_drop_pct": 30.0,
     "top_account_long_min_24h_pct": 0.0,
     "top_account_long_max_24h_pct": 200.0,
@@ -632,6 +633,11 @@ class PaperBot:
         config["old_rebound_short_limit_offset_pct"] = offset if offset >= 0 else 5.0
         config.pop("top_account_long_min_drop", None)
         config.pop("top_account_long_bypass_kline_drop_pct", None)
+        ratio_limit = fnum(str(config["top_account_long_ratio_limit"]))
+        config["top_account_long_ratio_limit"] = (
+            int(ratio_limit) if ratio_limit >= 2 and ratio_limit.is_integer()
+            else DEFAULT_CONFIG["top_account_long_ratio_limit"]
+        )
         for key in ("top_account_long_min_drop_pct", "top_account_long_min_24h_pct",
                     "top_account_long_max_24h_pct", "top_account_long_min_quote_volume_usdt"):
             config[key] = fnum(config.get(key), DEFAULT_CONFIG[key])
@@ -1182,6 +1188,7 @@ class PaperBot:
             "old_rebound_whitelist_min_24h_change_pct": float,
             "pre_start_long_enabled": str,
             "top_account_long_enabled": str,
+            "top_account_long_ratio_limit": float,
             "top_account_long_min_drop_pct": float,
             "top_account_long_min_24h_pct": float,
             "top_account_long_max_24h_pct": float,
@@ -1297,6 +1304,10 @@ class PaperBot:
                 raise ValueError("妖币多空比降幅门槛和成交额下限不能为负")
             if ratio_limits["top_account_long_min_24h_pct"] > ratio_limits["top_account_long_max_24h_pct"]:
                 raise ValueError("妖币多空比策略24h涨幅下限不能高于上限")
+            if "top_account_long_ratio_limit" in patch:
+                ratio_limit = fnum(str(patch["top_account_long_ratio_limit"]))
+                if ratio_limit < 2 or not ratio_limit.is_integer():
+                    raise ValueError("大户账户多空比拉取条数须为不小于 2 的整数")
             for key in ("top_account_long_margin_per_trade_usdt", "top_account_long_take_profit_roi_pct",
                         "top_account_long_stop_loss_roi_pct"):
                 if key in patch and fnum(patch[key]) <= 0:
@@ -1334,7 +1345,7 @@ class PaperBot:
                     value = caster(patch[key])
                 if key == "old_rebound_short_entry_type":
                     value = value.strip().upper()
-                if key == "top_account_long_leverage":
+                if key in {"top_account_long_leverage", "top_account_long_ratio_limit"}:
                     value = int(value)
                 if key == "shared_pool_priority" and value not in {"old_rebound_short", "pre_start_long"}:
                     value = "old_rebound_short"
@@ -3941,9 +3952,10 @@ class PaperBot:
 
     def top_account_ratio_check(self, symbol: str, threshold: float) -> tuple[bool, str, float]:
         label = "5m 大户账户多空比"
+        limit = self.config["top_account_long_ratio_limit"]
         try:
             rows = http_get_json_once(self.config["market_base_url"], "/futures/data/topLongShortAccountRatio",
-                                      {"symbol": symbol, "period": "5m", "limit": 30}, timeout=2.5)
+                                      {"symbol": symbol, "period": "5m", "limit": limit}, timeout=2.5)
         except urllib.error.HTTPError as exc:
             hint = "（请求过于频繁）" if exc.code == 429 else ""
             return False, f"{label}拉取失败：币安返回 HTTP {exc.code}{hint}", 0.0
@@ -3961,9 +3973,9 @@ class PaperBot:
             if isinstance(code, int) and code < 0:
                 return False, f"{label}拉取失败：币安接口错误码 {code}", 0.0
             return False, f"{label}数据不可用：返回格式错误，预期为列表", 0.0
-        if len(rows) != 30:
-            actual_count = f"只返回 {len(rows)} 条" if len(rows) < 30 else f"返回 {len(rows)} 条"
-            return False, f"{label}数据条数不符：{actual_count}，需要 30 条", 0.0
+        if len(rows) != limit:
+            actual_count = f"只返回 {len(rows)} 条" if len(rows) < limit else f"返回 {len(rows)} 条"
+            return False, f"{label}数据条数不符：{actual_count}，需要 {limit} 条", 0.0
 
         series = []
         for index, row in enumerate(rows, start=1):
@@ -3979,7 +3991,7 @@ class PaperBot:
             if ratio < 0:
                 return False, f"{label}数据不可用：返回的第 {index} 条多空比字段无效", 0.0
             series.append((stamp, ratio))
-        if len({stamp for stamp, _ in series}) != 30:
+        if len({stamp for stamp, _ in series}) != len(series):
             return False, f"{label}数据不可用：时间戳重复", 0.0
         series.sort()
         age_ms = int(utc_now().timestamp() * 1000) - series[-1][0]
@@ -3992,12 +4004,12 @@ class PaperBot:
         # With a nonnegative latest ratio, the highest positive baseline gives the largest percentage drop.
         peak = Decimal(str(max(value for _, value in series[:-1])))
         if peak <= 0:
-            return False, f"{label}拉取成功，但前 29 条没有正数基准，无法计算降幅", latest
+            return False, f"{label}拉取成功，但前 {limit - 1} 条没有正数基准，无法计算降幅", latest
         drop_times_100 = (peak - Decimal(str(latest))) * 100
         drop_pct = drop_times_100 / peak
         passed = drop_times_100 > peak * Decimal(str(threshold))
         outcome = "拉取成功，降幅达标" if passed else "拉取成功，但多空比降幅不足"
-        detail = (f"{label}{outcome}：前 29 条最高 {peak:g} → 最新 {latest:g}，"
+        detail = (f"{label}{outcome}：前 {limit - 1} 条最高 {peak:g} → 最新 {latest:g}，"
                   f"降幅 {drop_pct:.2f}%，需 > {threshold:g}%")
         return passed, detail, latest
 
