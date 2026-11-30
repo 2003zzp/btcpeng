@@ -237,6 +237,23 @@
               老币反弹限价挂单偏移 (%)
               <input name="old_rebound_short_limit_offset_pct" type="number" min="0" step="any" />
             </label>
+            <h3 class="settings-subsection">妖币多空比策略仓位与退出</h3>
+            <label>
+              妖币做多保证金 (U)
+              <input name="top_account_long_margin_per_trade_usdt" type="number" step="any" />
+            </label>
+            <label>
+              妖币做多杠杆 (x)
+              <input name="top_account_long_leverage" type="number" min="1" step="1" />
+            </label>
+            <label title="按仓位 ROI 计算，只影响本策略以后新开的订单。">
+              妖币做多初始止盈 ROI (%)
+              <input name="top_account_long_take_profit_roi_pct" type="number" step="any" />
+            </label>
+            <label title="填写正数，按仓位亏损 ROI 计算，只影响本策略以后新开的订单。">
+              妖币做多初始止损 ROI (%)
+              <input name="top_account_long_stop_loss_roi_pct" type="number" step="any" />
+            </label>
             <h3 class="settings-subsection">全局保护单</h3>
             <label>
               止盈 ROI (%)
@@ -411,11 +428,11 @@
               <input name="top_account_long_enabled" type="checkbox" />
               <span>启用妖币多空比做多</span>
             </label>
-            <label title="以历史多空比为基准计算降幅，超过设定百分比才通过。">
+            <label title="以5m大户账户多空比前29条最高值为基准计算降幅，超过设定百分比才通过。">
               大户账户多空比降幅门槛 (%)
               <input name="top_account_long_min_drop_pct" type="number" min="0" step="any" />
             </label>
-            <label title="先通过最低降幅门槛；任一周期降幅超过此值，就跳过5m和15m实时K线检查。">
+            <label title="先通过最低降幅门槛；5m多空比降幅超过此值，就跳过5m实时K线检查。">
               跳过实时 K 线的降幅门槛 (%)
               <input name="top_account_long_bypass_kline_drop_pct" type="number" min="0" step="any" />
             </label>

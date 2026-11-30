@@ -19,16 +19,16 @@ class TopAccountLongTest(unittest.TestCase):
         self.now = 1_796_019_420_000
 
     def market(self, base, path, params, timeout):
-        period = 300_000 if "5m" in params.values() else 900_000
+        period = 300_000
         start = self.now // period * period
         if path == "/futures/data/topLongShortAccountRatio":
-            self.assertEqual(params["limit"], 30)
+            self.assertEqual(params, {"symbol": "FIGHTUSDT", "period": "5m", "limit": 30})
             rows = [{"timestamp": start - (29-i) * period, "longShortRatio":
-                     "4.07" if i == 5 and period == 900_000 else "2.1"} for i in range(30)]
+                     "4.07" if i == 5 else "2.1"} for i in range(30)]
             return list(reversed(rows))
         self.assertEqual(path, "/fapi/v1/klines")
-        return [[start, "0.49", "0.51", "0.48", "0.5" if period == 300_000 else "0.48",
-                 "0", start + period - 1]]
+        self.assertEqual(params, {"symbol": "FIGHTUSDT", "interval": "5m", "limit": 1})
+        return [[start, "0.49", "0.51", "0.48", "0.5", "0", start + period - 1]]
 
     def enable(self):
         self.bot.update_settings({"top_account_long_enabled": "true"})
@@ -42,20 +42,20 @@ class TopAccountLongTest(unittest.TestCase):
             result = self.bot.build_top_account_long_signals([self.ticker], set())
         return result, request
 
-    def test_distinct_periods_can_satisfy_the_two_conditions(self):
+    def test_middle_band_checks_only_five_minute_ratio_and_live_candle(self):
         self.enable()
         signals, request = self.evaluate(self.mid_band_market)
         self.assertEqual(len(signals), 1)
         self.assertEqual((signals[0].side, signals[0].reject_reason), ("LONG", ""))
         detail = " ".join(signals[0].decision_steps)
-        self.assertIn("15m", detail)
+        self.assertNotIn("15m", detail)
         self.assertIn("32.00%", detail)
         self.assertIn("5m", detail)
-        self.assertEqual(request.call_count, 4)
+        self.assertEqual(request.call_count, 2)
 
     def mid_band_market(self, base, path, params, timeout):
         rows = self.market(base, path, params, timeout)
-        if path.endswith("Ratio") and params["period"] == "15m":
+        if path.endswith("Ratio"):
             rows[0]["longShortRatio"] = "2.125"
             rows[24]["longShortRatio"] = "3.125"
         return rows
@@ -67,35 +67,37 @@ class TopAccountLongTest(unittest.TestCase):
         self.assertEqual(signals[0].reject_reason, "")
         self.assertIn("跳过", signals[0].analyzer_reason)
         self.assertNotIn("上涨", signals[0].trigger_reason)
-        self.assertEqual(request.call_count, 2)
+        self.assertEqual(request.call_count, 1)
 
     def test_exact_bypass_threshold_requires_candles(self):
         self.enable()
         self.bot.update_settings({"top_account_long_bypass_kline_drop_pct": "32"})
         signals, request = self.evaluate(self.mid_band_market)
         self.assertEqual(signals[0].reject_reason, "")
-        self.assertEqual(request.call_count, 4)
+        self.assertEqual(request.call_count, 2)
 
         self.bot.update_settings({"top_account_long_bypass_kline_drop_pct": "31.99"})
         self.assertEqual(self.bot.load_config()["top_account_long_bypass_kline_drop_pct"], 31.99)
         signals, request = self.evaluate(self.mid_band_market)
         self.assertIn("跳过", signals[0].analyzer_reason)
-        self.assertEqual(request.call_count, 2)
+        self.assertEqual(request.call_count, 1)
 
-    def test_absolute_rise_does_not_count_and_missing_history_does_not_pass(self):
+    def test_ratio_rise_or_missing_history_does_not_fetch_candles(self):
         self.enable()
 
-        def incomplete(base, path, params, timeout):
+        def rising(base, path, params, timeout):
             rows = self.market(base, path, params, timeout)
-            if path.endswith("Ratio") and params["period"] == "15m":
-                return rows[:-1]
-            if path.endswith("Ratio"):
-                rows[0]["longShortRatio"] = "8"
+            rows[0]["longShortRatio"] = "8"
             return rows
 
-        signals, request = self.evaluate(incomplete)
-        self.assertIn("多空比", signals[0].reject_reason)
-        self.assertEqual(request.call_count, 2)
+        def incomplete(*args, **kwargs):
+            return self.market(*args, **kwargs)[:-1]
+
+        for market in (rising, incomplete):
+            with self.subTest(market=market.__name__):
+                signals, request = self.evaluate(market)
+                self.assertIn("多空比", signals[0].reject_reason)
+                self.assertEqual(request.call_count, 1)
 
     def test_closed_green_bar_does_not_pass_live_condition(self):
         self.enable()
@@ -103,13 +105,26 @@ class TopAccountLongTest(unittest.TestCase):
         def closed(base, path, params, timeout):
             rows = self.mid_band_market(base, path, params, timeout)
             if path.endswith("/klines"):
-                duration = 300_000 if params["interval"] == "5m" else 900_000
-                rows[0][0] -= duration
-                rows[0][6] -= duration
+                rows[0][0] -= 300_000
+                rows[0][6] -= 300_000
             return rows
 
         signals, _ = self.evaluate(closed)
         self.assertIn("实时K线", signals[0].reject_reason)
+
+    def test_flat_or_falling_live_candle_fails_in_middle_band(self):
+        self.enable()
+        for latest in ("0.49", "0.48"):
+            with self.subTest(latest=latest):
+                def market(base, path, params, timeout):
+                    rows = self.mid_band_market(base, path, params, timeout)
+                    if path.endswith("/klines"):
+                        rows[0][4] = latest
+                    return rows
+
+                signals, request = self.evaluate(market)
+                self.assertIn("5m实时K线", signals[0].reject_reason)
+                self.assertEqual(request.call_count, 2)
 
     def test_disabled_or_filtered_symbols_do_not_fetch_data(self):
         self.assertEqual(self.evaluate()[1].call_count, 0)
@@ -157,11 +172,11 @@ class TopAccountLongTest(unittest.TestCase):
         self.bot.update_settings({"top_account_long_min_drop_pct": "49"})
         signals, request = self.evaluate()
         self.assertIn("多空比降幅不足", signals[0].reject_reason)
-        self.assertEqual(request.call_count, 2)
+        self.assertEqual(request.call_count, 1)
 
         def exactly_thirty(base, path, params, timeout):
             rows = self.market(base, path, params, timeout)
-            if path.endswith("Ratio") and params["period"] == "15m":
+            if path.endswith("Ratio"):
                 rows[24]["longShortRatio"] = "3"
             return rows
 
@@ -181,9 +196,62 @@ class TopAccountLongTest(unittest.TestCase):
 
         def stale(base, path, params, timeout):
             rows = self.market(base, path, params, timeout)
-            period = 300_000 if params["period"] == "5m" else 900_000
             for row in rows:
-                row["timestamp"] -= period
+                row["timestamp"] -= 300_000
             return rows
 
         self.assertIn("过期", self.evaluate(stale)[0][0].analyzer_reason)
+
+    def test_execution_settings_inherit_then_save_independently(self):
+        self.bot.config_path.write_text(
+            '{"margin_per_trade_usdt": 7, "leverage": 4, "take_profit_roi_pct": 15, "stop_loss_roi_pct": 9}',
+            encoding="utf-8",
+        )
+        self.bot = server.PaperBot(self.bot.config_path, self.bot.state_path)
+        fields = ("margin_per_trade_usdt", "leverage", "take_profit_roi_pct", "stop_loss_roi_pct")
+        keys = [f"top_account_long_{field}" for field in fields]
+        self.assertEqual([self.bot.config.get(key) for key in keys], [7, 4, 15, 9])
+        self.bot.update_settings(dict(zip(keys, ["12.5", "25", "22.5", "10.5"])))
+        config = self.bot.load_config()
+        self.assertEqual([config[key] for key in keys], [12.5, 25, 22.5, 10.5])
+        self.assertEqual([config[field] for field in fields], [7, 4, 15, 9])
+        for key, invalid in ((keys[0], "nan"), (keys[1], "2.5"), (keys[2], "0"), (keys[3], "-1")):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                self.bot.update_settings({key: invalid})
+
+    def test_open_uses_own_sizing_and_roi_with_exchange_leverage(self):
+        self.enable()
+        signal = self.evaluate()[0][0]
+        signal.price = 100
+        self.bot.update_settings({"top_account_long_margin_per_trade_usdt": 12,
+                                  "top_account_long_leverage": 25,
+                                  "top_account_long_take_profit_roi_pct": 20,
+                                  "top_account_long_stop_loss_roi_pct": 12})
+        self.bot.get_available_balance = Mock(return_value=1000)
+        self.bot.ensure_exchange_settings = Mock(return_value=4)
+        self.bot.exposure_pct = Mock(return_value=0)
+        submit = Mock(side_effect=[{"orderId": 1}, {"algoId": 2}, {"algoId": 3}])
+        self.bot.signed_exchange_request_position_aware = submit
+        info = {"filters": [{"filterType": "PRICE_FILTER", "tickSize": "0.01"},
+                            {"filterType": "LOT_SIZE", "stepSize": "0.001"}]}
+        record = self.bot.exchange_open_position(signal, info)
+        self.bot.ensure_exchange_settings.assert_called_once_with(signal.symbol, 25, target_margin_type="ISOLATED")
+        self.assertEqual((record["margin_usdt"], record["leverage"]), (12, 4))
+        self.assertEqual((record["take_profit_roi_pct"], record["stop_loss_roi_pct"]), (20, 12))
+        self.assertEqual([float(call.args[2]["triggerPrice"]) for call in submit.call_args_list[1:]], [97, 105])
+        self.bot.update_settings({"top_account_long_stop_loss_roi_pct": 400})
+        with self.assertRaisesRegex(RuntimeError, "ROI"):
+            self.bot.exchange_open_position(signal, info)
+        self.assertEqual(submit.call_count, 3)
+
+    def test_existing_position_keeps_opening_roi(self):
+        self.bot.state["positions"] = [
+            {"symbol": "FIGHTUSDT", "side": "LONG", "entry_price": 100,
+             "quantity": 1, "margin_usdt": 25, "signal_mode": "top_account_long",
+             "take_profit_roi_pct": 20, "stop_loss_roi_pct": 12}
+        ]
+        self.bot.close_position = Mock()
+        self.bot.update_settings({"top_account_long_take_profit_roi_pct": 80})
+        self.bot.refresh_positions({"FIGHTUSDT": 105})
+        self.bot.close_position.assert_called_once()
+        self.assertEqual(self.bot.close_position.call_args.args[2], "止盈平仓")

@@ -101,6 +101,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "top_account_long_min_24h_pct": 0.0,
     "top_account_long_max_24h_pct": 200.0,
     "top_account_long_min_quote_volume_usdt": 5_000_000.0,
+    "top_account_long_margin_per_trade_usdt": None,
+    "top_account_long_leverage": None,
+    "top_account_long_take_profit_roi_pct": None,
+    "top_account_long_stop_loss_roi_pct": None,
     "pre_start_volume_auto_trade_enabled": False,
     "pre_start_volume_15m_min_usdt": 250_000.0,
     "pre_start_volume_relative_min": 1.25,
@@ -595,6 +599,12 @@ class PaperBot:
             config["pre_start_take_profit_roi_pct"] = float(config["take_profit_roi_pct"])
         if config.get("pre_start_stop_loss_roi_pct") is None:
             config["pre_start_stop_loss_roi_pct"] = float(config["stop_loss_roi_pct"])
+        for suffix in ("margin_per_trade_usdt", "leverage", "take_profit_roi_pct", "stop_loss_roi_pct"):
+            key = f"top_account_long_{suffix}"
+            value = fnum(config[key])
+            if value <= 0 or (suffix == "leverage" and not value.is_integer()):
+                value = fnum(config[suffix], DEFAULT_CONFIG[suffix])
+            config[key] = max(1, int(value)) if suffix == "leverage" else value
         global_margin_type = str(config.get("margin_type", "ISOLATED")).upper()
         config["margin_type"] = global_margin_type if global_margin_type in {"ISOLATED", "CROSSED"} else "ISOLATED"
         for key in ("pre_start_margin_type", "old_rebound_short_margin_type", "tradfi_margin_type"):
@@ -1178,6 +1188,10 @@ class PaperBot:
             "top_account_long_min_24h_pct": float,
             "top_account_long_max_24h_pct": float,
             "top_account_long_min_quote_volume_usdt": float,
+            "top_account_long_margin_per_trade_usdt": float,
+            "top_account_long_leverage": float,
+            "top_account_long_take_profit_roi_pct": float,
+            "top_account_long_stop_loss_roi_pct": float,
             "pre_start_volume_auto_trade_enabled": str,
             "pre_start_volume_15m_min_usdt": float,
             "pre_start_volume_relative_min": float,
@@ -1285,6 +1299,14 @@ class PaperBot:
                 raise ValueError("妖币多空比降幅门槛和成交额下限不能为负")
             if ratio_limits["top_account_long_min_24h_pct"] > ratio_limits["top_account_long_max_24h_pct"]:
                 raise ValueError("妖币多空比策略24h涨幅下限不能高于上限")
+            for key in ("top_account_long_margin_per_trade_usdt", "top_account_long_take_profit_roi_pct",
+                        "top_account_long_stop_loss_roi_pct"):
+                if key in patch and fnum(patch[key]) <= 0:
+                    raise ValueError("妖币多空比策略保证金、止盈和止损须为正数")
+            if "top_account_long_leverage" in patch:
+                leverage = fnum(patch["top_account_long_leverage"])
+                if leverage < 1 or not leverage.is_integer():
+                    raise ValueError("妖币多空比策略杠杆须为正整数")
             if "old_rebound_whitelist_min_24h_change_pct" in patch:
                 threshold = fnum(patch["old_rebound_whitelist_min_24h_change_pct"], float("nan"))
                 if not 0 <= threshold <= 1000:
@@ -1314,6 +1336,8 @@ class PaperBot:
                     value = caster(patch[key])
                 if key == "old_rebound_short_entry_type":
                     value = value.strip().upper()
+                if key == "top_account_long_leverage":
+                    value = int(value)
                 if key == "shared_pool_priority" and value not in {"old_rebound_short", "pre_start_long"}:
                     value = "old_rebound_short"
                 if key == "tradfi_priority" and value not in {"LONG", "SHORT"}:
@@ -2338,6 +2362,10 @@ class PaperBot:
             base_margin = float(self.config.get("old_rebound_short_margin_per_trade_usdt", self.config.get("margin_per_trade_usdt", 9.0)))
             target_leverage = max(1, int(self.config.get("old_rebound_short_leverage", self.config.get("leverage", 3))))
             tier = "old_rebound_short_fixed"
+        elif signal.signal_mode == "top_account_long":
+            base_margin = self.config["top_account_long_margin_per_trade_usdt"]
+            target_leverage = self.config["top_account_long_leverage"]
+            tier = "top_account_long_fixed"
         else:
             base_margin = float(self.config.get("margin_per_trade_usdt", 9.0))
             target_leverage = max(1, int(self.config.get("leverage", 3)))
@@ -2390,9 +2418,11 @@ class PaperBot:
         if self.exposure_pct(extra_notional=notional + reserved) > float(self.config.get("max_exposure_pct", 65.0)):
             self.event("risk", "仓位敞口达到上限，本轮停止新增持仓")
             return None
-        if signal.signal_mode == "pre_start_long":
-            stop_roi_pct = float(self.config["pre_start_stop_loss_roi_pct"])
-            take_roi_pct = float(self.config["pre_start_take_profit_roi_pct"])
+        independent_roi = signal.signal_mode in {"pre_start_long", "tradfi_us_equity", "top_account_long"}
+        if signal.signal_mode in {"pre_start_long", "top_account_long"}:
+            prefix = "pre_start" if signal.signal_mode == "pre_start_long" else "top_account_long"
+            stop_roi_pct = float(self.config[f"{prefix}_stop_loss_roi_pct"])
+            take_roi_pct = float(self.config[f"{prefix}_take_profit_roi_pct"])
         elif signal.signal_mode == "tradfi_us_equity":
             side = "long" if signal.side == "LONG" else "short"
             stop_roi_pct = float(self.config.get(f"tradfi_{side}_stop_loss_roi_pct") or self.config["tradfi_stop_loss_roi_pct"])
@@ -2405,7 +2435,7 @@ class PaperBot:
                 signal, symbol_info, sizing, notional, leverage, margin_type, exchange_mode,
                 limit_offset, stop_roi_pct, take_roi_pct, stop_trigger_price_type, take_trigger_price_type,
             )
-        if signal.signal_mode not in {"pre_start_long", "tradfi_us_equity"} and not reverse_order and fnum(signal.planned_stop_price) > 0 and fnum(signal.planned_take_profit_price) > 0:
+        if not independent_roi and not reverse_order and fnum(signal.planned_stop_price) > 0 and fnum(signal.planned_take_profit_price) > 0:
             stop_price = fnum(signal.planned_stop_price)
             take_profit = fnum(signal.planned_take_profit_price)
         else:
@@ -2418,12 +2448,17 @@ class PaperBot:
             else:
                 stop_price = signal.price * (1.0 + stop_pct)
                 take_profit = signal.price * (1.0 - take_pct)
-        if signal.signal_mode in {"pre_start_long", "tradfi_us_equity"} and (
+        if independent_roi and (
             stop_price <= 0 or take_profit <= 0
             or fnum(self.round_price(symbol_info, stop_price)) <= 0
             or fnum(self.round_price(symbol_info, take_profit)) <= 0
         ):
             raise RuntimeError("本策略初始止盈或止损 ROI 对当前杠杆无效，未提交开仓")
+        if signal.signal_mode == "top_account_long" and not (
+            fnum(self.round_price(symbol_info, stop_price)) < signal.price
+            < fnum(self.round_price(symbol_info, take_profit))
+        ):
+            raise RuntimeError("妖币多空比策略初始止盈或止损 ROI 不符合合约价格步长，未提交开仓")
         qty_text = self.round_quantity(symbol_info, notional / signal.price)
         if fnum(qty_text) <= 0:
             raise RuntimeError(f"{signal.symbol} 计算出的下单数量为 0")
@@ -2519,7 +2554,7 @@ class PaperBot:
             "decision_steps": list(signal.decision_steps),
             "signal_review_id": self.signal_review_id(int(self.state.get("scan_count", 0)), signal.symbol, signal.signal_mode),
         }
-        if signal.signal_mode in {"pre_start_long", "tradfi_us_equity"}:
+        if independent_roi:
             record["stop_loss_roi_pct"] = stop_roi_pct
             record["take_profit_roi_pct"] = take_roi_pct
         self.state.setdefault("open_order_history", []).insert(0, {**record, "close_reason": f"{self.exchange_record_prefix()} 开仓记录"})
@@ -3907,45 +3942,45 @@ class PaperBot:
         return metrics
 
     def top_account_ratio_check(
-        self, symbol: str, period: str, duration_ms: int, threshold: float, bypass_threshold: float,
+        self, symbol: str, threshold: float, bypass_threshold: float,
     ) -> tuple[bool, bool, str, float]:
         try:
             rows = http_get_json_once(self.config["market_base_url"], "/futures/data/topLongShortAccountRatio",
-                                      {"symbol": symbol, "period": period, "limit": 30}, timeout=2.5)
+                                      {"symbol": symbol, "period": "5m", "limit": 30}, timeout=2.5)
             series = sorted((int(row["timestamp"]), fnum(row["longShortRatio"], -1)) for row in rows)
             now_ms = int(utc_now().timestamp() * 1000)
             if (len(series) != 30 or len({stamp for stamp, _ in series}) != 30
                     or any(value < 0 for _, value in series)
-                    or not 0 <= now_ms - series[-1][0] < duration_ms):
+                    or not 0 <= now_ms - series[-1][0] < 300_000):
                 raise ValueError("invalid or stale ratio history")
         except (RuntimeError, OSError, ValueError, TypeError, KeyError):
-            return False, False, f"{period} 大户账户多空比数据不足或过期", 0.0
+            return False, False, "5m 大户账户多空比数据不足或过期", 0.0
 
         latest = series[-1][1]
         # With a nonnegative latest ratio, the highest positive baseline gives the largest percentage drop.
         peak = Decimal(str(max(value for _, value in series[:-1])))
         if peak <= 0:
-            return False, False, f"{period} 大户账户多空比前29条没有正数基准，无法计算降幅", latest
+            return False, False, "5m 大户账户多空比前29条没有正数基准，无法计算降幅", latest
         drop_times_100 = (peak - Decimal(str(latest))) * 100
         drop_pct = drop_times_100 / peak
-        detail = (f"{period} 大户账户多空比：前29条最高 {peak:g} → 最新 {latest:g}，"
+        detail = (f"5m 大户账户多空比：前29条最高 {peak:g} → 最新 {latest:g}，"
                   f"降幅 {drop_pct:.2f}% / 门槛 > {threshold:g}%")
         passed = drop_times_100 > peak * Decimal(str(threshold))
         bypass = passed and drop_times_100 > peak * Decimal(str(bypass_threshold))
         return passed, bypass, detail, latest
 
-    def top_account_live_candle_check(self, symbol: str, period: str) -> tuple[bool, str]:
+    def top_account_live_candle_check(self, symbol: str) -> tuple[bool, str]:
         try:
             rows = http_get_json_once(self.config["market_base_url"], "/fapi/v1/klines",
-                                      {"symbol": symbol, "interval": period, "limit": 1}, timeout=2.5)
+                                      {"symbol": symbol, "interval": "5m", "limit": 1}, timeout=2.5)
             candle = rows[-1]
             now_ms = int(utc_now().timestamp() * 1000)
             opening, price = fnum(candle[1]), fnum(candle[4])
             if opening <= 0 or price <= 0 or not int(candle[0]) <= now_ms <= int(candle[6]):
                 raise ValueError("no current candle")
         except (RuntimeError, OSError, ValueError, TypeError, KeyError, IndexError):
-            return False, f"{period} 当前未收盘K线不可用"
-        return price > opening, f"{period} 实时K线 {pct(price, opening):+.2f}%（相对本根开盘价）"
+            return False, "5m 当前未收盘K线不可用"
+        return price > opening, f"5m 实时K线 {pct(price, opening):+.2f}%（相对本根开盘价）"
 
     def build_top_account_long_signals(self, tickers: list[dict[str, Any]], open_symbols: set[str]) -> list[Signal]:
         if not self.config["top_account_long_enabled"]:
@@ -3976,29 +4011,26 @@ class PaperBot:
         if limit <= 0:
             return []
         start = max(0, int(self.state.get("scan_count", 0)) - 1) * limit % len(candidates) if len(candidates) > limit else 0
-        periods = (("5m", 300_000), ("15m", 900_000))
         signals = []
         for item in (candidates[start:] + candidates[:start])[:limit]:
             symbol = item["symbol"]
-            ratios = [self.top_account_ratio_check(symbol, period, duration, threshold, bypass_threshold)
-                      for period, duration in periods]
-            ratio_pass = any(passed for passed, _, _, _ in ratios)
-            bypass_kline = any(bypass for _, bypass, _, _ in ratios)
-            details = [detail for _, _, detail, _ in ratios]
-            direction = "大户账户比转弱 / 实时K线上涨"
-            trigger = "大户账户多空比下降，实时K线上涨"
+            ratio_pass, bypass_kline, ratio_detail, latest_ratio = self.top_account_ratio_check(
+                symbol, threshold, bypass_threshold,
+            )
+            details = [ratio_detail]
+            direction = "5m 大户账户比转弱 / 实时K线上涨"
+            trigger = "5m 大户账户多空比下降，实时K线上涨"
             if not ratio_pass:
                 reject = "大户账户多空比降幅不足或数据不可用"
             elif bypass_kline:
-                bypass_periods = "、".join(period for (period, _), (_, bypass, _, _) in zip(periods, ratios) if bypass)
                 direction = "大户账户多空比大幅下降"
-                trigger = f"{bypass_periods} 大户账户多空比降幅超过 {bypass_threshold:g}%，跳过实时K线"
+                trigger = f"5m 大户账户多空比降幅超过 {bypass_threshold:g}%，跳过实时K线"
                 details.append(trigger)
                 reject = ""
             else:
-                candles = [self.top_account_live_candle_check(symbol, period) for period, _ in periods]
-                details.extend(detail for _, detail in candles)
-                reject = "" if any(passed for passed, _ in candles) else "5m/15m实时K线未确认上涨"
+                candle_pass, candle_detail = self.top_account_live_candle_check(symbol)
+                details.append(candle_detail)
+                reject = "" if candle_pass else "5m实时K线未确认上涨"
             reason = self.decision_summary(reject)
             signals.append(Signal(
                 symbol=symbol, side="LONG", score=0, price=fnum(item["lastPrice"]),
@@ -4006,8 +4038,7 @@ class PaperBot:
                 change_4h_pct=0, change_1h_pct=0, short_move_pct=0, volume_ratio=0,
                 open_interest_usdt=0, open_interest_24h_pct=0, open_interest_4h_pct=0,
                 open_interest_1h_pct=0, funding_rate_pct=0,
-                long_short_ratio=next((ratio for passed, bypass, _, ratio in ratios
-                                       if (bypass if bypass_kline else passed)), 0),
+                long_short_ratio=latest_ratio if ratio_pass else 0,
                 volume_4h_ratio=0, taker_long_short_ratio=0, oi_volume_ratio=0,
                 signal_mode="top_account_long", signal_heat_level="normal", market_regime_score=0,
                 market_regime_label="", market_regime_reason="", risk_level="注意",
@@ -4717,7 +4748,7 @@ class PaperBot:
             price = price_map.get(pos["symbol"], fnum(pos.get("last_price"), pos["entry_price"]))
             self.update_position_pnl(pos, price)
             roi = fnum(pos.get("roi_pct"))
-            if pos.get("signal_mode") in {"pre_start_long", "tradfi_us_equity"} and pos.get("take_profit_roi_pct") is not None:
+            if pos.get("signal_mode") in {"pre_start_long", "tradfi_us_equity", "top_account_long"} and pos.get("take_profit_roi_pct") is not None:
                 take_roi_pct = fnum(pos["take_profit_roi_pct"])
                 stop_roi_pct = fnum(pos.get("stop_loss_roi_pct"), float(self.config.get("stop_loss_roi_pct", 86.0)))
             else:
