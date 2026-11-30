@@ -21,14 +21,11 @@ class TopAccountLongTest(unittest.TestCase):
     def market(self, base, path, params, timeout):
         period = 300_000
         start = self.now // period * period
-        if path == "/futures/data/topLongShortAccountRatio":
-            self.assertEqual(params, {"symbol": "FIGHTUSDT", "period": "5m", "limit": 30})
-            rows = [{"timestamp": start - (29-i) * period, "longShortRatio":
-                     "4.07" if i == 5 else "2.1"} for i in range(30)]
-            return list(reversed(rows))
-        self.assertEqual(path, "/fapi/v1/klines")
-        self.assertEqual(params, {"symbol": "FIGHTUSDT", "interval": "5m", "limit": 1})
-        return [[start, "0.49", "0.51", "0.48", "0.5", "0", start + period - 1]]
+        self.assertEqual(path, "/futures/data/topLongShortAccountRatio")
+        self.assertEqual(params, {"symbol": "FIGHTUSDT", "period": "5m", "limit": 30})
+        rows = [{"timestamp": start - (29-i) * period, "longShortRatio":
+                 "4.07" if i == 5 else "2.1"} for i in range(30)]
+        return list(reversed(rows))
 
     def enable(self):
         self.bot.update_settings({"top_account_long_enabled": "true"})
@@ -42,7 +39,7 @@ class TopAccountLongTest(unittest.TestCase):
             result = self.bot.build_top_account_long_signals([self.ticker], set())
         return result, request
 
-    def test_middle_band_checks_only_five_minute_ratio_and_live_candle(self):
+    def test_32_percent_drop_passes_on_ratio_alone(self):
         self.enable()
         signals, request = self.evaluate(self.mid_band_market)
         self.assertEqual(len(signals), 1)
@@ -51,36 +48,23 @@ class TopAccountLongTest(unittest.TestCase):
         self.assertNotIn("15m", detail)
         self.assertIn("32.00%", detail)
         self.assertIn("5m", detail)
-        self.assertEqual(request.call_count, 2)
-
-    def mid_band_market(self, base, path, params, timeout):
-        rows = self.market(base, path, params, timeout)
-        if path.endswith("Ratio"):
-            rows[0]["longShortRatio"] = "2.125"
-            rows[24]["longShortRatio"] = "3.125"
-        return rows
-
-    def test_above_default_bypass_does_not_fetch_candles(self):
-        self.enable()
-        self.assertEqual(self.bot.config.get("top_account_long_bypass_kline_drop_pct"), 40)
-        signals, request = self.evaluate()
-        self.assertEqual(signals[0].reject_reason, "")
-        self.assertIn("跳过", signals[0].analyzer_reason)
+        self.assertNotIn("K线", detail)
         self.assertNotIn("上涨", signals[0].trigger_reason)
         self.assertEqual(request.call_count, 1)
 
-    def test_exact_bypass_threshold_requires_candles(self):
-        self.enable()
-        self.bot.update_settings({"top_account_long_bypass_kline_drop_pct": "32"})
-        signals, request = self.evaluate(self.mid_band_market)
-        self.assertEqual(signals[0].reject_reason, "")
-        self.assertEqual(request.call_count, 2)
+    def mid_band_market(self, base, path, params, timeout):
+        rows = self.market(base, path, params, timeout)
+        rows[0]["longShortRatio"] = "2.125"
+        rows[24]["longShortRatio"] = "3.125"
+        return rows
 
-        self.bot.update_settings({"top_account_long_bypass_kline_drop_pct": "31.99"})
-        self.assertEqual(self.bot.load_config()["top_account_long_bypass_kline_drop_pct"], 31.99)
-        signals, request = self.evaluate(self.mid_band_market)
-        self.assertIn("跳过", signals[0].analyzer_reason)
-        self.assertEqual(request.call_count, 1)
+    def test_legacy_kline_bypass_threshold_is_ignored(self):
+        key = "top_account_long_bypass_kline_drop_pct"
+        self.bot.config_path.write_text('{"top_account_long_bypass_kline_drop_pct": 90}', encoding="utf-8")
+        self.bot.config = self.bot.load_config()
+        self.assertNotIn(key, self.bot.config)
+        self.bot.update_settings({key: "70"})
+        self.assertNotIn(key, self.bot.config)
 
     def test_ratio_rise_or_missing_history_does_not_fetch_candles(self):
         self.enable()
@@ -142,33 +126,6 @@ class TopAccountLongTest(unittest.TestCase):
                 signals, request = self.evaluate(market)
                 self.assertIn(expected, signals[0].reject_reason)
                 self.assertEqual(request.call_count, 1)
-
-    def test_closed_green_bar_does_not_pass_live_condition(self):
-        self.enable()
-
-        def closed(base, path, params, timeout):
-            rows = self.mid_band_market(base, path, params, timeout)
-            if path.endswith("/klines"):
-                rows[0][0] -= 300_000
-                rows[0][6] -= 300_000
-            return rows
-
-        signals, _ = self.evaluate(closed)
-        self.assertIn("实时K线", signals[0].reject_reason)
-
-    def test_flat_or_falling_live_candle_fails_in_middle_band(self):
-        self.enable()
-        for latest in ("0.49", "0.48"):
-            with self.subTest(latest=latest):
-                def market(base, path, params, timeout):
-                    rows = self.mid_band_market(base, path, params, timeout)
-                    if path.endswith("/klines"):
-                        rows[0][4] = latest
-                    return rows
-
-                signals, request = self.evaluate(market)
-                self.assertIn("5m实时K线", signals[0].reject_reason)
-                self.assertEqual(request.call_count, 2)
 
     def test_disabled_or_filtered_symbols_do_not_fetch_data(self):
         self.assertEqual(self.evaluate()[1].call_count, 0)

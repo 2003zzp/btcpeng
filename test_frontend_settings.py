@@ -75,7 +75,7 @@ class FrontendSettingsTest(unittest.TestCase):
     def test_settings_keep_unique_controls_across_hidden_panels(self):
         parser = InputNameParser()
         parser.feed(Path("web/index.html").read_text(encoding="utf-8"))
-        self.assertEqual(len(parser.named_controls), 101)
+        self.assertEqual(len(parser.named_controls), 100)
         self.assertEqual(len(parser.named_controls), len(set(parser.named_controls)))
         self.assertNotIn("old_rebound_short_min_history_days", parser.named_controls)
         self.assertNotIn("trade_direction_mode", parser.named_controls)
@@ -94,7 +94,8 @@ class FrontendSettingsTest(unittest.TestCase):
         parser.feed(Path("web/index.html").read_text(encoding="utf-8"))
         self.assertEqual(parser.input_attrs["top_account_long_enabled"]["type"], "checkbox")
         self.assertNotIn("top_account_long_min_drop", parser.named_controls)
-        for suffix in ("min_drop_pct", "bypass_kline_drop_pct", "min_24h_pct", "max_24h_pct", "min_quote_volume_usdt"):
+        self.assertNotIn("top_account_long_bypass_kline_drop_pct", parser.named_controls)
+        for suffix in ("min_drop_pct", "min_24h_pct", "max_24h_pct", "min_quote_volume_usdt"):
             attrs = parser.input_attrs[f"top_account_long_{suffix}"]
             self.assertEqual(attrs["step"], "any")
             self.assertNotIn("max", attrs)

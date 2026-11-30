@@ -97,7 +97,6 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "pre_start_long_enabled": False,
     "top_account_long_enabled": False,
     "top_account_long_min_drop_pct": 30.0,
-    "top_account_long_bypass_kline_drop_pct": 40.0,
     "top_account_long_min_24h_pct": 0.0,
     "top_account_long_max_24h_pct": 200.0,
     "top_account_long_min_quote_volume_usdt": 5_000_000.0,
@@ -632,11 +631,11 @@ class PaperBot:
         offset = fnum(config.get("old_rebound_short_limit_offset_pct"), -1)
         config["old_rebound_short_limit_offset_pct"] = offset if offset >= 0 else 5.0
         config.pop("top_account_long_min_drop", None)
-        for key in ("top_account_long_min_drop_pct", "top_account_long_bypass_kline_drop_pct", "top_account_long_min_24h_pct",
+        config.pop("top_account_long_bypass_kline_drop_pct", None)
+        for key in ("top_account_long_min_drop_pct", "top_account_long_min_24h_pct",
                     "top_account_long_max_24h_pct", "top_account_long_min_quote_volume_usdt"):
             config[key] = fnum(config.get(key), DEFAULT_CONFIG[key])
-        for key in ("top_account_long_min_drop_pct", "top_account_long_bypass_kline_drop_pct",
-                    "top_account_long_min_quote_volume_usdt"):
+        for key in ("top_account_long_min_drop_pct", "top_account_long_min_quote_volume_usdt"):
             if config[key] < 0:
                 config[key] = DEFAULT_CONFIG[key]
         for key in ("tradfi_min_24h_change_pct", "tradfi_max_4h_change_pct",
@@ -1184,7 +1183,6 @@ class PaperBot:
             "pre_start_long_enabled": str,
             "top_account_long_enabled": str,
             "top_account_long_min_drop_pct": float,
-            "top_account_long_bypass_kline_drop_pct": float,
             "top_account_long_min_24h_pct": float,
             "top_account_long_max_24h_pct": float,
             "top_account_long_min_quote_volume_usdt": float,
@@ -1289,13 +1287,13 @@ class PaperBot:
             if shared_min > shared_max:
                 raise ValueError("双策略24h涨幅下限不能高于上限")
             ratio_limits = {key: fnum(patch.get(key, self.config[key]), float("nan")) for key in (
-                "top_account_long_min_drop_pct", "top_account_long_bypass_kline_drop_pct", "top_account_long_min_24h_pct",
+                "top_account_long_min_drop_pct", "top_account_long_min_24h_pct",
                 "top_account_long_max_24h_pct", "top_account_long_min_quote_volume_usdt",
             )}
             if not all(math.isfinite(value) for value in ratio_limits.values()):
                 raise ValueError("妖币多空比策略参数须为有效数字")
             if any(ratio_limits[key] < 0 for key in ("top_account_long_min_drop_pct",
-                   "top_account_long_bypass_kline_drop_pct", "top_account_long_min_quote_volume_usdt")):
+                   "top_account_long_min_quote_volume_usdt")):
                 raise ValueError("妖币多空比降幅门槛和成交额下限不能为负")
             if ratio_limits["top_account_long_min_24h_pct"] > ratio_limits["top_account_long_max_24h_pct"]:
                 raise ValueError("妖币多空比策略24h涨幅下限不能高于上限")
@@ -3941,83 +3939,67 @@ class PaperBot:
             pass
         return metrics
 
-    def top_account_ratio_check(
-        self, symbol: str, threshold: float, bypass_threshold: float,
-    ) -> tuple[bool, bool, str, float]:
+    def top_account_ratio_check(self, symbol: str, threshold: float) -> tuple[bool, str, float]:
         label = "5m 大户账户多空比"
         try:
             rows = http_get_json_once(self.config["market_base_url"], "/futures/data/topLongShortAccountRatio",
                                       {"symbol": symbol, "period": "5m", "limit": 30}, timeout=2.5)
         except urllib.error.HTTPError as exc:
             hint = "（请求过于频繁）" if exc.code == 429 else ""
-            return False, False, f"{label}拉取失败：币安返回 HTTP {exc.code}{hint}", 0.0
+            return False, f"{label}拉取失败：币安返回 HTTP {exc.code}{hint}", 0.0
         except (TimeoutError, urllib.error.URLError) as exc:
             cause = exc.reason if isinstance(exc, urllib.error.URLError) else exc
             reason = "请求超时" if isinstance(cause, TimeoutError) else "网络连接异常"
-            return False, False, f"{label}拉取失败：{reason}", 0.0
+            return False, f"{label}拉取失败：{reason}", 0.0
         except (json.JSONDecodeError, UnicodeError):
-            return False, False, f"{label}数据不可用：接口返回的不是有效 JSON", 0.0
+            return False, f"{label}数据不可用：接口返回的不是有效 JSON", 0.0
         except (RuntimeError, OSError, http.client.HTTPException, ValueError, TypeError, KeyError) as exc:
-            return False, False, f"{label}拉取失败：{type(exc).__name__}", 0.0
+            return False, f"{label}拉取失败：{type(exc).__name__}", 0.0
 
         if not isinstance(rows, list):
             code = rows.get("code") if isinstance(rows, dict) else None
             if isinstance(code, int) and code < 0:
-                return False, False, f"{label}拉取失败：币安接口错误码 {code}", 0.0
-            return False, False, f"{label}数据不可用：返回格式错误，预期为列表", 0.0
+                return False, f"{label}拉取失败：币安接口错误码 {code}", 0.0
+            return False, f"{label}数据不可用：返回格式错误，预期为列表", 0.0
         if len(rows) != 30:
             actual_count = f"只返回 {len(rows)} 条" if len(rows) < 30 else f"返回 {len(rows)} 条"
-            return False, False, f"{label}数据条数不符：{actual_count}，需要 30 条", 0.0
+            return False, f"{label}数据条数不符：{actual_count}，需要 30 条", 0.0
 
         series = []
         for index, row in enumerate(rows, start=1):
             if not isinstance(row, dict):
-                return False, False, f"{label}数据不可用：返回的第 {index} 条记录格式错误", 0.0
+                return False, f"{label}数据不可用：返回的第 {index} 条记录格式错误", 0.0
             try:
                 stamp = int(row["timestamp"])
                 if stamp <= 0:
                     raise ValueError("nonpositive timestamp")
             except (KeyError, TypeError, ValueError, OverflowError):
-                return False, False, f"{label}数据不可用：返回的第 {index} 条时间戳字段无效", 0.0
+                return False, f"{label}数据不可用：返回的第 {index} 条时间戳字段无效", 0.0
             ratio = fnum(row.get("longShortRatio"), -1)
             if ratio < 0:
-                return False, False, f"{label}数据不可用：返回的第 {index} 条多空比字段无效", 0.0
+                return False, f"{label}数据不可用：返回的第 {index} 条多空比字段无效", 0.0
             series.append((stamp, ratio))
         if len({stamp for stamp, _ in series}) != 30:
-            return False, False, f"{label}数据不可用：时间戳重复", 0.0
+            return False, f"{label}数据不可用：时间戳重复", 0.0
         series.sort()
         age_ms = int(utc_now().timestamp() * 1000) - series[-1][0]
         if age_ms < 0:
-            return False, False, f"{label}数据不可用：最新时间戳晚于服务器时间 {abs(age_ms) / 1000:g} 秒", 0.0
+            return False, f"{label}数据不可用：最新时间戳晚于服务器时间 {abs(age_ms) / 1000:g} 秒", 0.0
         if age_ms >= 300_000:
-            return False, False, f"{label}数据已过期：最新一条距今已过去 {age_ms / 1000:g} 秒，须小于 300 秒", 0.0
+            return False, f"{label}数据已过期：最新一条距今已过去 {age_ms / 1000:g} 秒，须小于 300 秒", 0.0
 
         latest = series[-1][1]
         # With a nonnegative latest ratio, the highest positive baseline gives the largest percentage drop.
         peak = Decimal(str(max(value for _, value in series[:-1])))
         if peak <= 0:
-            return False, False, f"{label}拉取成功，但前 29 条没有正数基准，无法计算降幅", latest
+            return False, f"{label}拉取成功，但前 29 条没有正数基准，无法计算降幅", latest
         drop_times_100 = (peak - Decimal(str(latest))) * 100
         drop_pct = drop_times_100 / peak
         passed = drop_times_100 > peak * Decimal(str(threshold))
         outcome = "拉取成功，降幅达标" if passed else "拉取成功，但多空比降幅不足"
         detail = (f"{label}{outcome}：前 29 条最高 {peak:g} → 最新 {latest:g}，"
                   f"降幅 {drop_pct:.2f}%，需 > {threshold:g}%")
-        bypass = passed and drop_times_100 > peak * Decimal(str(bypass_threshold))
-        return passed, bypass, detail, latest
-
-    def top_account_live_candle_check(self, symbol: str) -> tuple[bool, str]:
-        try:
-            rows = http_get_json_once(self.config["market_base_url"], "/fapi/v1/klines",
-                                      {"symbol": symbol, "interval": "5m", "limit": 1}, timeout=2.5)
-            candle = rows[-1]
-            now_ms = int(utc_now().timestamp() * 1000)
-            opening, price = fnum(candle[1]), fnum(candle[4])
-            if opening <= 0 or price <= 0 or not int(candle[0]) <= now_ms <= int(candle[6]):
-                raise ValueError("no current candle")
-        except (RuntimeError, OSError, ValueError, TypeError, KeyError, IndexError):
-            return False, "5m 当前未收盘K线不可用"
-        return price > opening, f"5m 实时K线 {pct(price, opening):+.2f}%（相对本根开盘价）"
+        return passed, detail, latest
 
     def build_top_account_long_signals(self, tickers: list[dict[str, Any]], open_symbols: set[str]) -> list[Signal]:
         if not self.config["top_account_long_enabled"]:
@@ -4026,7 +4008,6 @@ class PaperBot:
         high = self.config["top_account_long_max_24h_pct"]
         volume_floor = self.config["top_account_long_min_quote_volume_usdt"]
         threshold = self.config["top_account_long_min_drop_pct"]
-        bypass_threshold = self.config["top_account_long_bypass_kline_drop_pct"]
         blocked = set(normalize_symbol_list(self.config.get("blocked_symbols", []),
                                             str(self.config.get("quote_asset", "USDT"))))
         pending = {entry["symbol"] for entry in self.tracked_limit_entries()}
@@ -4051,25 +4032,9 @@ class PaperBot:
         signals = []
         for item in (candidates[start:] + candidates[:start])[:limit]:
             symbol = item["symbol"]
-            ratio_pass, bypass_kline, ratio_detail, latest_ratio = self.top_account_ratio_check(
-                symbol, threshold, bypass_threshold,
-            )
-            details = [ratio_detail]
-            direction = "5m 大户账户比转弱 / 实时K线上涨"
-            trigger = "5m 大户账户多空比下降，实时K线上涨"
-            if not ratio_pass:
-                reject = ratio_detail
-                direction = "5m 大户账户多空比未通过"
-                trigger = ""
-            elif bypass_kline:
-                direction = "大户账户多空比大幅下降"
-                trigger = f"5m 大户账户多空比降幅超过 {bypass_threshold:g}%，跳过实时K线"
-                details.append(trigger)
-                reject = ""
-            else:
-                candle_pass, candle_detail = self.top_account_live_candle_check(symbol)
-                details.append(candle_detail)
-                reject = "" if candle_pass else "5m实时K线未确认上涨"
+            ratio_pass, ratio_detail, latest_ratio = self.top_account_ratio_check(symbol, threshold)
+            reject = "" if ratio_pass else ratio_detail
+            direction = "5m 大户账户多空比降幅达标" if ratio_pass else "5m 大户账户多空比未通过"
             reason = self.decision_summary(reject)
             signals.append(Signal(
                 symbol=symbol, side="LONG", score=0, price=fnum(item["lastPrice"]),
@@ -4082,8 +4047,8 @@ class PaperBot:
                 signal_mode="top_account_long", signal_heat_level="normal", market_regime_score=0,
                 market_regime_label="", market_regime_reason="", risk_level="注意",
                 analyzer_direction=direction, analyzer_confidence_pct=0,
-                analyzer_reason="；".join(details), trigger_reason=trigger,
-                reject_reason=reject, decision_summary=reason, decision_steps=[*details, f"最终结论：{reason}"],
+                analyzer_reason=ratio_detail, trigger_reason=direction if ratio_pass else "",
+                reject_reason=reject, decision_summary=reason, decision_steps=[ratio_detail, f"最终结论：{reason}"],
                 priority="中", signal_model="top_account_long_v1",
             ))
         return signals
