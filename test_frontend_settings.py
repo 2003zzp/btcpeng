@@ -75,7 +75,7 @@ class FrontendSettingsTest(unittest.TestCase):
     def test_settings_keep_unique_controls_across_hidden_panels(self):
         parser = InputNameParser()
         parser.feed(Path("web/index.html").read_text(encoding="utf-8"))
-        self.assertEqual(len(parser.named_controls), 101)
+        self.assertEqual(len(parser.named_controls), 103)
         self.assertEqual(len(parser.named_controls), len(set(parser.named_controls)))
         self.assertNotIn("old_rebound_short_min_history_days", parser.named_controls)
         self.assertNotIn("trade_direction_mode", parser.named_controls)
@@ -106,6 +106,10 @@ class FrontendSettingsTest(unittest.TestCase):
     def test_top_account_long_has_independent_execution_controls(self):
         parser = InputNameParser()
         parser.feed(Path("web/index.html").read_text(encoding="utf-8"))
+        self.assertIn("top_account_long_entry_type", parser.select_names)
+        offset = parser.input_attrs["top_account_long_limit_offset_pct"]
+        self.assertEqual((offset["type"], offset["step"]), ("number", "any"))
+        self.assertNotIn("max", offset)
         for suffix in ("margin_per_trade_usdt", "leverage", "take_profit_roi_pct", "stop_loss_roi_pct"):
             attrs = parser.input_attrs[f"top_account_long_{suffix}"]
             self.assertEqual(attrs["type"], "number")

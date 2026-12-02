@@ -239,6 +239,17 @@
             </label>
             <h3 class="settings-subsection">妖币多空比策略仓位与退出</h3>
             <label>
+              妖币多空比开仓方式
+              <select name="top_account_long_entry_type">
+                <option value="MARKET">市价单</option>
+                <option value="LIMIT">限价挂单</option>
+              </select>
+            </label>
+            <label title="仅限价挂单生效：按合约最新成交价向下回调，止盈止损以挂单价为基准。">
+              妖币限价挂单回调 (%)
+              <input name="top_account_long_limit_offset_pct" type="number" min="0" step="any" />
+            </label>
+            <label>
               妖币做多保证金 (U)
               <input name="top_account_long_margin_per_trade_usdt" type="number" step="any" />
             </label>

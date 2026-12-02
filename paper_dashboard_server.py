@@ -103,6 +103,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "top_account_long_min_quote_volume_usdt": 5_000_000.0,
     "top_account_long_margin_per_trade_usdt": None,
     "top_account_long_leverage": None,
+    "top_account_long_entry_type": "MARKET",
+    "top_account_long_limit_offset_pct": 5.0,
     "top_account_long_take_profit_roi_pct": None,
     "top_account_long_stop_loss_roi_pct": None,
     "pre_start_volume_auto_trade_enabled": False,
@@ -631,6 +633,12 @@ class PaperBot:
         config["old_rebound_short_entry_type"] = entry_type if entry_type in {"MARKET", "LIMIT"} else "MARKET"
         offset = fnum(config.get("old_rebound_short_limit_offset_pct"), -1)
         config["old_rebound_short_limit_offset_pct"] = offset if offset >= 0 else 5.0
+        entry_type = str(config["top_account_long_entry_type"]).strip().upper()
+        config["top_account_long_entry_type"] = entry_type if entry_type in {"MARKET", "LIMIT"} else "MARKET"
+        offset = fnum(config["top_account_long_limit_offset_pct"], -1)
+        config["top_account_long_limit_offset_pct"] = (
+            offset if 0 <= offset < 100 else DEFAULT_CONFIG["top_account_long_limit_offset_pct"]
+        )
         config.pop("top_account_long_min_drop", None)
         config.pop("top_account_long_bypass_kline_drop_pct", None)
         ratio_limit = fnum(str(config["top_account_long_ratio_limit"]))
@@ -677,6 +685,7 @@ class PaperBot:
         state.setdefault("exchange_open_positions", [])
         state.setdefault("reconciled_close_ids", [])
         state.pop("pending_open_signals", None)
+        # Keep the existing persisted key so outstanding orders survive upgrades.
         state.setdefault("old_rebound_limit_entries", {})
         state.setdefault("stop_loss_cooldown_overrides", {})
         for key in (
@@ -1103,7 +1112,7 @@ class PaperBot:
             with self.lock:
                 self.event("trade", f"已提交 {self.exchange_label()} 全部平仓 {closed} 笔")
                 if self.tracked_limit_entries():
-                    self.event("warn", "全部平仓不会撤销未成交的老币反弹限价单，请在交易所单独撤单。")
+                    self.event("warn", "全部平仓不会撤销未成交的限价开仓单，请在交易所单独撤单。")
                 self.persist()
         except Exception as exc:
             with self.lock:
@@ -1138,7 +1147,7 @@ class PaperBot:
             if self.state.get("positions"):
                 return {"ok": False, "error": f"{self.exchange_label()} 仍有持仓，请先全部平仓后再重置。", **self.snapshot()}
             if self.tracked_limit_entries():
-                return {"ok": False, "error": "仍有老币反弹限价单待处理，请先在交易所撤单或等待成交后同步。", **self.snapshot()}
+                return {"ok": False, "error": "仍有限价开仓单待处理，请先在交易所撤单或等待成交后同步。", **self.snapshot()}
             self.stop_event.set()
             self.state["running"] = False
             self.state["next_scan_at"] = None
@@ -1195,6 +1204,8 @@ class PaperBot:
             "top_account_long_min_quote_volume_usdt": float,
             "top_account_long_margin_per_trade_usdt": float,
             "top_account_long_leverage": float,
+            "top_account_long_entry_type": str,
+            "top_account_long_limit_offset_pct": float,
             "top_account_long_take_profit_roi_pct": float,
             "top_account_long_stop_loss_roi_pct": float,
             "pre_start_volume_auto_trade_enabled": str,
@@ -1328,13 +1339,19 @@ class PaperBot:
             if "live_trading_enabled" in patch:
                 use_live = str(patch["live_trading_enabled"]).strip().lower() in {"1", "true", "yes", "on"}
                 if use_live != self.is_live_trading() and self.tracked_limit_entries():
-                    raise ValueError("仍有老币反弹限价单待处理，暂不能切换实盘/测试网")
+                    raise ValueError("仍有限价开仓单待处理，暂不能切换实盘/测试网")
             if "old_rebound_short_entry_type" in patch:
                 if str(patch["old_rebound_short_entry_type"]).strip().upper() not in {"MARKET", "LIMIT"}:
                     raise ValueError("老币反弹开仓方式无效")
             if "old_rebound_short_limit_offset_pct" in patch:
                 if fnum(patch["old_rebound_short_limit_offset_pct"], -1) < 0:
                     raise ValueError("老币反弹限价偏移须为非负的有效数字")
+            if "top_account_long_entry_type" in patch:
+                if str(patch["top_account_long_entry_type"]).strip().upper() not in {"MARKET", "LIMIT"}:
+                    raise ValueError("妖币多空比策略开仓方式无效")
+            if "top_account_long_limit_offset_pct" in patch:
+                if not 0 <= fnum(patch["top_account_long_limit_offset_pct"], -1) < 100:
+                    raise ValueError("妖币限价回调须为非负且小于 100%，否则无法计算有效买入价")
             for key, caster in allowed.items():
                 if key not in patch:
                     continue
@@ -1343,7 +1360,7 @@ class PaperBot:
                     value = raw_value in {"1", "true", "yes", "on"}
                 else:
                     value = caster(patch[key])
-                if key == "old_rebound_short_entry_type":
+                if key in {"old_rebound_short_entry_type", "top_account_long_entry_type"}:
                     value = value.strip().upper()
                 if key in {"top_account_long_leverage", "top_account_long_ratio_limit"}:
                     value = int(value)
@@ -2395,7 +2412,7 @@ class PaperBot:
         return self.exchange_open_position_with_sizing(signal, symbol_info, sizing)
 
     def exchange_open_position_with_sizing(self, signal: Signal, symbol_info: dict[str, Any], sizing: dict[str, Any]) -> dict[str, Any] | None:
-        """按仓位计划开市价单，再提交止损/止盈条件单；保护单失败则尝试紧急平仓。"""
+        """按仓位计划开仓；限价单成交后由挂单同步流程补保护单。"""
         available = self.get_available_balance()
         margin = fnum(sizing.get("margin_usdt"))
         if margin <= 0:
@@ -2405,8 +2422,9 @@ class PaperBot:
             stop_trigger_price_type = self.config["stop_loss_trigger_price_type"]
             take_trigger_price_type = self.config["take_profit_trigger_price_type"]
             exchange_mode = self.exchange_mode()
-            limit_offset = self.config["old_rebound_short_limit_offset_pct"]
-            limit_enabled = self.config["old_rebound_short_entry_type"] == "LIMIT"
+            entry_prefix = "top_account_long" if signal.signal_mode == "top_account_long" else "old_rebound_short"
+            limit_offset = self.config[f"{entry_prefix}_limit_offset_pct"]
+            limit_enabled = self.config[f"{entry_prefix}_entry_type"] == "LIMIT"
         original_side = str(signal.side).upper()
         execution_side = self.execution_side(original_side, signal.signal_mode)
         reverse_order = execution_side != original_side
@@ -2439,9 +2457,11 @@ class PaperBot:
         else:
             stop_roi_pct = float(self.config.get("stop_loss_roi_pct", 86.0))
             take_roi_pct = float(self.config.get("take_profit_roi_pct", 90.0))
-        if limit_enabled and signal.signal_mode == "old_rebound_short" and execution_side == "SHORT":
-            return self.submit_old_rebound_limit_entry(
-                signal, symbol_info, sizing, notional, leverage, margin_type, exchange_mode,
+        if limit_enabled and (signal.signal_mode, execution_side) in {
+            ("old_rebound_short", "SHORT"), ("top_account_long", "LONG"),
+        }:
+            return self.submit_limit_entry(
+                signal, symbol_info, sizing, notional, leverage, margin_type, exchange_mode, execution_side,
                 limit_offset, stop_roi_pct, take_roi_pct, stop_trigger_price_type, take_trigger_price_type,
             )
         if not independent_roi and not reverse_order and fnum(signal.planned_stop_price) > 0 and fnum(signal.planned_take_profit_price) > 0:
@@ -2589,32 +2609,36 @@ class PaperBot:
         return {**entry["signal"], "reject_reason": label, "decision_summary": detail,
                 "decision_steps": [*entry["signal"]["decision_steps"], detail]}
 
-    def submit_old_rebound_limit_entry(
+    def submit_limit_entry(
         self, signal: Signal, symbol_info: dict[str, Any], sizing: dict[str, Any],
-        notional: float, leverage: float, margin_type: str, exchange_mode: str,
+        notional: float, leverage: float, margin_type: str, exchange_mode: str, side: str,
         offset: float, stop_roi: float, take_roi: float, stop_trigger: str, take_trigger: str,
     ) -> dict[str, Any]:
         current = fnum(self.latest_contract_price(signal.symbol))
         if current <= 0:
             raise RuntimeError("合约最新价无效，未提交限价单")
         tick = Decimal(str(self.get_symbol_filter(symbol_info, "PRICE_FILTER").get("tickSize", "0.00000001")))
-        raw_price = Decimal(str(current)) * (1 + Decimal(str(offset)) / 100)
-        limit_price = (raw_price / tick).to_integral_value(rounding=ROUND_CEILING) * tick if tick > 0 else raw_price
+        price_direction = -1 if side == "LONG" else 1
+        rounding = ROUND_DOWN if side == "LONG" else ROUND_CEILING
+        raw_price = Decimal(str(current)) * (1 + price_direction * Decimal(str(offset)) / 100)
+        limit_price = (raw_price / tick).to_integral_value(rounding=rounding) * tick if tick > 0 else raw_price
         price_text = format(limit_price.normalize(), "f")
         base = fnum(price_text)
         if base <= 0:
             raise RuntimeError("限价无效，未提交开仓")
-        stop = limit_price * (1 + Decimal(str(stop_roi)) / Decimal(str(leverage)) / 100)
-        take = limit_price * (1 - Decimal(str(take_roi)) / Decimal(str(leverage)) / 100)
+        stop = limit_price * (1 + price_direction * Decimal(str(stop_roi)) / Decimal(str(leverage)) / 100)
+        take = limit_price * (1 - price_direction * Decimal(str(take_roi)) / Decimal(str(leverage)) / 100)
         stop_price = self.round_price(symbol_info, stop)
         take_price = self.round_price(symbol_info, take)
         qty = self.round_quantity(symbol_info, notional / base)
-        if not 0 < fnum(take_price) < base < fnum(stop_price) or fnum(qty) <= 0:
+        lower, upper = (stop_price, take_price) if side == "LONG" else (take_price, stop_price)
+        if not 0 < fnum(lower) < base < fnum(upper) or fnum(qty) <= 0:
             raise RuntimeError("限价单数量或止盈止损价格无效，未提交开仓")
-        client_id = f"orl-{uuid4().hex[:24]}"
+        prefix = "tal" if signal.signal_mode == "top_account_long" else "orl"
+        client_id = f"{prefix}-{uuid4().hex[:24]}"
         entry = {
             "client_id": client_id, "execution_mode": exchange_mode, "symbol": signal.symbol,
-            "side": "SHORT", "original_side": "SHORT", "reverse_order": False,
+            "side": side, "original_side": str(signal.side).upper(), "reverse_order": False,
             "time": iso_now(), "submitted_ms": int(time.time() * 1000), "status": "SUBMITTING",
             "signal": {**signal.__dict__, "decision_steps": list(signal.decision_steps)},
             "limit_price": price_text, "quantity": qty, "margin_type": margin_type, "leverage": leverage,
@@ -2623,28 +2647,28 @@ class PaperBot:
             "stop_price": stop_price, "take_profit": take_price,
             "stop_loss_roi_pct": stop_roi, "take_profit_roi_pct": take_roi,
             "stop_loss_trigger_price_type": stop_trigger, "take_profit_trigger_price_type": take_trigger,
-            "signal_review_id": self.signal_review_id(int(self.state.get("scan_count", 0)), signal.symbol),
+            "signal_review_id": self.signal_review_id(int(self.state.get("scan_count", 0)), signal.symbol, signal.signal_mode),
         }
         with self.limit_entry_lock:
             with self.lock:
                 if self.exchange_mode() != exchange_mode:
                     raise RuntimeError("交易账户已切换，未提交限价单")
                 if any(row["symbol"] == signal.symbol for row in self.tracked_limit_entries()):
-                    raise RuntimeError("此币种已有老币反弹限价单")
+                    raise RuntimeError("此币种已有待处理的限价开仓单")
                 self.state["old_rebound_limit_entries"][client_id] = entry
                 self.persist()
             try:
                 response = self.signed_exchange_request_position_aware(
                     "POST", "/fapi/v1/order",
-                    {"symbol": signal.symbol, "side": "SELL", "type": "LIMIT", "timeInForce": "GTC",
+                    {"symbol": signal.symbol, "side": self.futures_side(side), "type": "LIMIT", "timeInForce": "GTC",
                      "quantity": qty, "price": price_text, "newClientOrderId": client_id},
-                    "SHORT",
+                    side,
                 )
                 with self.lock:
                     entry["entry_order_id"] = response.get("orderId")
                     entry["status"] = str(response.get("status") or "NEW")
                     entry["filled_qty"] = fnum(response.get("executedQty"))
-                    self.event("info", f"{signal.symbol} 老币反弹已挂空单，限价 {price_text}")
+                    self.event("info", f"{signal.symbol} 已挂{self.side_cn(side)}单，限价 {price_text}")
                     self.persist()
             except Exception as exc:
                 with self.lock:
@@ -2711,17 +2735,19 @@ class PaperBot:
         positions = self.signed_exchange_request("GET", "/fapi/v2/positionRisk", {"symbol": entry["symbol"]})
         if not isinstance(positions, list):
             raise RuntimeError("限价成交后无法确认当前持仓")
-        short_qty = next((-Decimal(str(row["positionAmt"])) for row in positions
-                          if row.get("symbol") == entry["symbol"] and fnum(row.get("positionAmt")) < 0), Decimal(0))
-        if not short_qty:
+        position_direction = 1 if entry["side"] == "LONG" else -1
+        position_qty = next((abs(Decimal(str(row["positionAmt"]))) for row in positions
+                             if row.get("symbol") == entry["symbol"]
+                             and position_direction * fnum(row.get("positionAmt")) > 0), Decimal(0))
+        if not position_qty:
             filled_at = parse_time_ms(order.get("updateTime"))
             if not filled_at or int(time.time() * 1000) - filled_at < 10_000:
-                raise RuntimeError("限价成交后等待交易所同步空仓数量")
+                raise RuntimeError("限价成交后等待交易所同步持仓数量")
             self.clear_limit_entry_protection(entry)
             self.record_filled_limit_entry(entry, order, protected=False)
             return
         if entry.get("protection_crossed"):
-            self.close_unprotected_limit_fill(entry, short_qty, order)
+            self.close_unprotected_limit_fill(entry, position_qty, order)
             return
         try:
             self.protect_filled_limit_entry(entry)
@@ -2732,11 +2758,11 @@ class PaperBot:
                 self.state["old_rebound_limit_entries"][client_id]["protection_crossed"] = True
                 self.event("risk", f"{entry['symbol']} 成交后已到保护触发价，尝试市价平掉限价成交仓位")
                 self.persist()
-            self.close_unprotected_limit_fill(entry, short_qty, order)
+            self.close_unprotected_limit_fill(entry, position_qty, order)
             return
         self.record_filled_limit_entry(entry, order, protected=True)
 
-    def close_unprotected_limit_fill(self, entry: dict[str, Any], short_qty: Decimal, order: dict[str, Any]) -> None:
+    def close_unprotected_limit_fill(self, entry: dict[str, Any], position_qty: Decimal, order: dict[str, Any]) -> None:
         stored = self.state["old_rebound_limit_entries"][entry["client_id"]]
         close_client_id = f"{entry['client_id']}-exit"
         if stored.get("exit_attempted"):
@@ -2747,15 +2773,15 @@ class PaperBot:
             except RuntimeError as exc:
                 if "-2013" not in str(exc):
                     raise
-        qty = min(short_qty, Decimal(str(order["executedQty"])))
+        qty = min(position_qty, Decimal(str(order["executedQty"])))
         with self.lock:
             stored["exit_attempted"] = True
             self.persist()
         self.signed_exchange_request_position_aware(
             "POST", "/fapi/v1/order",
-            {**self.market_close_order_params(entry["symbol"], "SHORT", format(qty, "f")),
+            {**self.market_close_order_params(entry["symbol"], entry["side"], format(qty, "f")),
              "newClientOrderId": close_client_id},
-            "SHORT",
+            entry["side"],
         )
 
     def clear_limit_entry_protection(self, entry: dict[str, Any]) -> None:
@@ -2800,10 +2826,10 @@ class PaperBot:
                     self.persist()
                 algo = self.signed_exchange_request_position_aware(
                     "POST", "/fapi/v1/algoOrder",
-                    {"algoType": "CONDITIONAL", "symbol": entry["symbol"], "side": "BUY", "type": kind,
+                    {"algoType": "CONDITIONAL", "symbol": entry["symbol"], "side": self.close_side(entry["side"]), "type": kind,
                      "triggerPrice": entry[price_key], "workingType": entry[trigger_key],
                      "closePosition": "true", "clientAlgoId": algo_client_id},
-                    "SHORT",
+                    entry["side"],
                 )
             if not algo.get("algoId"):
                 raise RuntimeError("交易所未确认限价仓位保护单")
@@ -2817,7 +2843,7 @@ class PaperBot:
         qty = str(order["executedQty"])
         actual_price = fnum(order.get("avgPrice")) or fnum(order.get("cumQuote")) / fnum(qty) or fnum(entry["limit_price"])
         signal = Signal(**entry["signal"])
-        outcome = "止盈止损按限价计算" if protected else "交易所已无空仓，无需补挂保护单"
+        outcome = "止盈止损按限价计算" if protected else "交易所已无对应持仓，无需补挂保护单"
         self.update_signal_decision(signal, "", f"限价挂单 {entry['limit_price']} 已成交 {qty}，{outcome}")
         signal.decision_summary = f"已提交 {self.exchange_label()} 开仓（限价已成交）"
         record = {
@@ -2837,9 +2863,9 @@ class PaperBot:
             self.state.setdefault("open_order_history", []).insert(0, {**record, "close_reason": f"{self.exchange_record_prefix()} 开仓记录"})
             self.state["open_order_history"] = self.state["open_order_history"][:500]
             stored["status"] = "PROTECTED"
-            self.event("trade", f"{signal.symbol} 老币反弹限价单已成交 {qty}，{outcome}")
+            self.event("trade", f"{signal.symbol} 限价单已成交 {qty}，{outcome}")
             self.persist()
-        if signal.symbol in self.config.get("old_rebound_whitelist_symbols", []):
+        if signal.signal_mode == "old_rebound_short" and signal.symbol in self.config.get("old_rebound_whitelist_symbols", []):
             try:
                 self.update_old_rebound_whitelist("remove", signal.symbol)
             except Exception as exc:

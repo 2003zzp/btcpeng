@@ -147,3 +147,97 @@ class OldReboundLimitEntryTest(unittest.TestCase):
         params = requests.call_args.args[2]
         self.assertEqual((params["side"], params["reduceOnly"], params["quantity"]), ("BUY", "true", "3"))
         self.assertFalse(self.bot.state["open_order_history"])
+
+    def use_top_account_signal(self):
+        self.signal.signal_mode = "top_account_long"
+        self.signal.side = "LONG"
+        self.signal.price = 1.02
+        self.bot.latest_contract_price.return_value = 1.0
+        self.bot.update_settings({"top_account_long_enabled": "true",
+                                  "top_account_long_take_profit_roi_pct": "50",
+                                  "top_account_long_stop_loss_roi_pct": "25"})
+
+    def test_top_account_market_is_default_and_uses_existing_protection(self):
+        self.use_top_account_signal()
+        request = self.bot.signed_exchange_request_position_aware
+        request.side_effect = [{"orderId": 10}, {"algoId": 31}, {"algoId": 32}]
+        record = self.submit()
+        self.assertEqual(request.call_args_list[0].args[2]["type"], "MARKET")
+        self.assertEqual((record["entry_price"], record["stop_price"], record["take_profit"]),
+                         (1.02, "0.969", "1.122"))
+        self.bot.latest_contract_price.assert_not_called()
+
+    def test_top_account_limit_settings_are_saved_and_validated(self):
+        self.assertEqual(self.bot.config.get("top_account_long_limit_offset_pct"), 5)
+        self.bot.update_settings({"top_account_long_entry_type": "limit",
+                                  "top_account_long_limit_offset_pct": "5.01"})
+        self.bot.config = self.bot.load_config()
+        self.assertEqual(self.bot.config["top_account_long_entry_type"], "LIMIT")
+        self.assertEqual(self.bot.config["top_account_long_limit_offset_pct"], 5.01)
+        self.assertEqual(self.bot.config["old_rebound_short_limit_offset_pct"], 5)
+        for key, value in (("entry_type", "STOP"), ("limit_offset_pct", "-1"),
+                           ("limit_offset_pct", "100"), ("limit_offset_pct", "nan")):
+            with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                self.bot.update_settings({f"top_account_long_{key}": value})
+        self.use_top_account_signal()
+        self.submit()
+        self.assertEqual(self.bot.signed_exchange_request_position_aware.call_args.args[2]["price"], "0.949")
+
+    def test_top_account_buy_limit_protects_at_order_price_after_restart(self):
+        self.use_top_account_signal()
+        self.bot.update_settings({"old_rebound_short_entry_type": "MARKET",
+                                  "top_account_long_entry_type": "LIMIT",
+                                  "reverse_orders_enabled": "true"})
+        record = self.submit()
+        self.assertTrue(record.get("pending_limit_entry"))
+        request = self.bot.signed_exchange_request_position_aware
+        (method, path, params, side), = [call.args for call in request.call_args_list]
+        self.assertEqual((method, path, side), ("POST", "/fapi/v1/order", "LONG"))
+        self.assertEqual((params["side"], params["price"], params["quantity"], params["timeInForce"]),
+                         ("BUY", "0.95", "15", "GTC"))
+        self.assertIn("已挂单", self.bot.snapshot()["state"]["candidates"][0]["decision_summary"])
+        self.assertFalse(self.bot.state["open_order_history"])
+
+        self.bot.crypto_symbols = {self.signal.symbol}
+        ticker = {"symbol": self.signal.symbol, "lastPrice": "1", "priceChangePercent": "15",
+                  "quoteVolume": "50000000"}
+        self.assertEqual(self.bot.build_top_account_long_signals([ticker], set()), [])
+
+        restarted = server.PaperBot(self.bot.config_path, self.bot.state_path)
+        restarted.update_settings({"top_account_long_stop_loss_roi_pct": "40"})
+        restarted.signed_exchange_request = Mock(side_effect=[
+            {"orderId": 10, "status": "FILLED", "executedQty": "15", "avgPrice": "0.94"},
+            [{"symbol": self.signal.symbol, "positionAmt": "-2", "positionSide": "SHORT"},
+             {"symbol": self.signal.symbol, "positionAmt": "15", "positionSide": "LONG"}],
+        ])
+        restarted.signed_exchange_request_position_aware = Mock(side_effect=[{"algoId": 31}, {"algoId": 32}])
+        restarted.mark_signal_review_opened = Mock()
+        restarted.publish_square_open_position_async = Mock()
+        restarted.reconcile_limit_entries()
+        protection = [call.args for call in restarted.signed_exchange_request_position_aware.call_args_list]
+        self.assertEqual([(args[2]["type"], args[2]["triggerPrice"], args[2]["side"], args[3]) for args in protection],
+                         [("STOP_MARKET", "0.902", "SELL", "LONG"),
+                          ("TAKE_PROFIT_MARKET", "1.045", "SELL", "LONG")])
+        record = restarted.state["open_order_history"][0]
+        self.assertEqual((record["signal_mode"], record["entry_price"], record["limit_price"]),
+                         ("top_account_long", 0.94, "0.95"))
+        self.assertTrue(record["signal_review_id"].endswith("-top-account-long"))
+
+    def test_top_account_protection_already_triggered_attempts_long_exit(self):
+        self.use_top_account_signal()
+        self.bot.update_settings({"top_account_long_entry_type": "LIMIT"})
+        self.submit()
+        self.bot.position_mode = Mock(return_value="one_way")
+        self.bot.signed_exchange_request = Mock(side_effect=[
+            {"orderId": 10, "status": "FILLED", "executedQty": "15", "avgPrice": "0.94"},
+            [{"symbol": self.signal.symbol, "positionAmt": "15"}],
+        ])
+        request = self.bot.signed_exchange_request_position_aware
+        request.reset_mock()
+        request.side_effect = [RuntimeError("-2021 Order would immediately trigger"), {"orderId": 11}]
+        self.bot.reconcile_limit_entries()
+
+        self.assertEqual([call.args[2]["type"] for call in request.call_args_list], ["STOP_MARKET", "MARKET"])
+        params, side = request.call_args.args[2:]
+        self.assertEqual((params["side"], params["reduceOnly"], params["quantity"], side),
+                         ("SELL", "true", "15", "LONG"))
