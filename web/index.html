@@ -334,13 +334,20 @@
               <input name="pre_start_volume_auto_trade_enabled" type="checkbox" />
               <span>允许持续放量池自动开仓</span>
             </label>
-            <label class="settings-check" title="关闭时市价开多；开启时按上涨偏移挂限价空单。">
+            <label class="settings-check" title="关闭时开多，开启时开空。">
               <input name="pre_start_long_reverse_orders_enabled" type="checkbox" />
               <span>预启动池开启反向订单</span>
             </label>
-            <label title="仅在预启动池开启反向订单时生效；按合约最新成交价向上偏移。">
-              预启动反向限价上涨偏移 (%)
-              <input name="pre_start_reverse_limit_offset_pct" type="number" min="0" step="any" />
+            <label>
+              预启动开仓方式
+              <select name="pre_start_entry_type">
+                <option value="MARKET">市价单</option>
+                <option value="LIMIT">限价挂单</option>
+              </select>
+            </label>
+            <label title="仅选择限价挂单时生效；按合约最新成交价，开多向下偏移，开空向上偏移。">
+              预启动限价偏移 (%)
+              <input name="pre_start_limit_offset_pct" type="number" min="0" step="any" />
             </label>
             <label>
               15m单根最低成交额 (U)

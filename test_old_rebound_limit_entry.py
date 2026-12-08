@@ -94,6 +94,7 @@ class OldReboundLimitEntryTest(unittest.TestCase):
         self.signal.price = 0.98
         self.bot.latest_contract_price.return_value = 1.0
         self.bot.update_settings({"pre_start_long_reverse_orders_enabled": "true",
+                                  "pre_start_entry_type": "LIMIT",
                                   "pre_start_stop_loss_roi_pct": 25, "pre_start_take_profit_roi_pct": 50,
                                   "old_rebound_short_entry_type": "MARKET"})
 
@@ -124,20 +125,53 @@ class OldReboundLimitEntryTest(unittest.TestCase):
                          ("pre_start_long", "LONG", "SHORT", 1.06, "1.05"))
         self.assertTrue(fill["reverse_order"])
 
-    def test_pre_start_reverse_uses_saved_custom_offset(self):
+    def test_pre_start_normal_limit_buys_below_latest_price(self):
         self.signal.signal_mode = "pre_start_long"
         self.signal.side = "LONG"
-        self.bot.update_settings({"pre_start_long_reverse_orders_enabled": "true",
-                                  "pre_start_reverse_limit_offset_pct": "7.25"})
+        self.bot.latest_contract_price.return_value = 1
+        self.bot.update_settings({"pre_start_entry_type": "limit", "pre_start_limit_offset_pct": "7.25",
+                                  "pre_start_stop_loss_roi_pct": 25, "pre_start_take_profit_roi_pct": 50})
         self.bot.config = self.bot.load_config()
-        self.assertEqual(self.bot.config.get("pre_start_reverse_limit_offset_pct"), 7.25)
-        self.submit()
-        self.assertEqual(self.bot.signed_exchange_request_position_aware.call_args.args[2]["price"], "0.537")
+        record = self.submit()
+        request = self.bot.signed_exchange_request_position_aware
+        request.assert_called_once()
+        params, side = request.call_args.args[2:]
+        self.assertEqual((params["type"], params["side"], params["price"], side),
+                         ("LIMIT", "BUY", "0.927", "LONG"))
+        entry = self.bot.tracked_limit_entries()[0]
+        self.assertEqual((record["side"], entry["stop_price"], entry["take_profit"]), ("LONG", "0.88", "1.019"))
 
-    def test_pre_start_reverse_rejects_invalid_offsets(self):
+    def test_pre_start_reverse_can_open_market_short(self):
+        self.signal.signal_mode = "pre_start_long"
+        self.signal.side = "LONG"
+        self.bot.update_settings({"pre_start_entry_type": "MARKET",
+                                  "pre_start_long_reverse_orders_enabled": "true"})
+        record = self.submit()
+        request = self.bot.signed_exchange_request_position_aware
+        params, side = request.call_args_list[0].args[2:]
+        self.assertEqual((params["type"], params["side"], side), ("MARKET", "SELL", "SHORT"))
+        self.assertLess(float(record["take_profit"]), self.signal.price)
+        self.assertGreater(float(record["stop_price"]), self.signal.price)
+        self.bot.latest_contract_price.assert_not_called()
+
+    def test_pre_start_legacy_config_keeps_previous_entry_type_and_offset(self):
+        for reverse, expected in ((True, "LIMIT"), (False, "MARKET")):
+            with self.subTest(reverse=reverse):
+                server.save_json(self.bot.config_path, {
+                    "pre_start_long_reverse_orders_enabled": reverse,
+                    "pre_start_reverse_limit_offset_pct": 7.25,
+                })
+                config = self.bot.load_config()
+                self.assertEqual(config.get("pre_start_entry_type"), expected)
+                self.assertEqual(config.get("pre_start_limit_offset_pct"), 7.25)
+                self.assertNotIn("pre_start_reverse_limit_offset_pct", config)
+
+    def test_pre_start_rejects_invalid_entry_settings(self):
+        with self.assertRaisesRegex(ValueError, "预启动"):
+            self.bot.update_settings({"pre_start_entry_type": "STOP"})
         for value in ("-1", "nan", "inf"):
             with self.subTest(value=value), self.assertRaisesRegex(ValueError, "预启动"):
-                self.bot.update_settings({"pre_start_reverse_limit_offset_pct": value})
+                self.bot.update_settings({"pre_start_limit_offset_pct": value})
 
     def test_pending_symbol_does_not_reach_order_checks_again(self):
         self.submit()

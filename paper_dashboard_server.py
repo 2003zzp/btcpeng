@@ -76,7 +76,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "volume_spike_ratio": 1.5,
     "old_rebound_short_reverse_orders_enabled": False,
     "pre_start_long_reverse_orders_enabled": False,
-    "pre_start_reverse_limit_offset_pct": 5.0,
+    "pre_start_entry_type": "MARKET",
+    "pre_start_limit_offset_pct": 5.0,
     "signal_score_threshold": 4.0,
     "market_confirm_min_score": 7.0,
     "short_market_confirm_min_score": 7.5,
@@ -572,8 +573,8 @@ class PaperBot:
     def load_config(self) -> dict[str, Any]:
         """合并默认配置与用户配置，并清理已移除功能的旧参数。"""
         config = json.loads(json.dumps(DEFAULT_CONFIG))
-        if self.config_path.exists():
-            deep_update(config, load_json(self.config_path, {}))
+        saved_config = load_json(self.config_path, {}) if self.config_path.exists() else {}
+        deep_update(config, saved_config)
         for key in list(config):
             if key.startswith("high_pullback_short_") or key in {
                 "max_daily_profit_enabled", "max_daily_profit_usdt",
@@ -635,10 +636,13 @@ class PaperBot:
         config["old_rebound_short_entry_type"] = entry_type if entry_type in {"MARKET", "LIMIT"} else "MARKET"
         offset = fnum(config.get("old_rebound_short_limit_offset_pct"), -1)
         config["old_rebound_short_limit_offset_pct"] = offset if offset >= 0 else 5.0
-        offset = fnum(config["pre_start_reverse_limit_offset_pct"], -1)
-        config["pre_start_reverse_limit_offset_pct"] = (
-            offset if offset >= 0 else DEFAULT_CONFIG["pre_start_reverse_limit_offset_pct"]
-        )
+        if "pre_start_entry_type" not in saved_config and config["pre_start_long_reverse_orders_enabled"]:
+            config["pre_start_entry_type"] = "LIMIT"
+        entry_type = str(config["pre_start_entry_type"]).strip().upper()
+        config["pre_start_entry_type"] = entry_type if entry_type in {"MARKET", "LIMIT"} else "MARKET"
+        legacy_offset = config.pop("pre_start_reverse_limit_offset_pct", DEFAULT_CONFIG["pre_start_limit_offset_pct"])
+        offset = fnum(saved_config.get("pre_start_limit_offset_pct", legacy_offset), -1)
+        config["pre_start_limit_offset_pct"] = offset if offset >= 0 else DEFAULT_CONFIG["pre_start_limit_offset_pct"]
         entry_type = str(config["top_account_long_entry_type"]).strip().upper()
         config["top_account_long_entry_type"] = entry_type if entry_type in {"MARKET", "LIMIT"} else "MARKET"
         offset = fnum(config["top_account_long_limit_offset_pct"], -1)
@@ -1301,7 +1305,8 @@ class PaperBot:
             "max_new_positions_per_scan": int,
             "old_rebound_short_reverse_orders_enabled": str,
             "pre_start_long_reverse_orders_enabled": str,
-            "pre_start_reverse_limit_offset_pct": float,
+            "pre_start_entry_type": str,
+            "pre_start_limit_offset_pct": float,
             "blocked_symbols": str,
             "live_trading_enabled": str,
             "square_publish_enabled": str,
@@ -1354,9 +1359,12 @@ class PaperBot:
             if "old_rebound_short_limit_offset_pct" in patch:
                 if fnum(patch["old_rebound_short_limit_offset_pct"], -1) < 0:
                     raise ValueError("老币反弹限价偏移须为非负的有效数字")
-            if "pre_start_reverse_limit_offset_pct" in patch:
-                if fnum(patch["pre_start_reverse_limit_offset_pct"], -1) < 0:
-                    raise ValueError("预启动反向限价上涨偏移须为非负的有效数字")
+            if "pre_start_entry_type" in patch:
+                if str(patch["pre_start_entry_type"]).strip().upper() not in {"MARKET", "LIMIT"}:
+                    raise ValueError("预启动开仓方式无效")
+            if "pre_start_limit_offset_pct" in patch:
+                if fnum(patch["pre_start_limit_offset_pct"], -1) < 0:
+                    raise ValueError("预启动限价偏移须为非负的有效数字")
             if "top_account_long_entry_type" in patch:
                 if str(patch["top_account_long_entry_type"]).strip().upper() not in {"MARKET", "LIMIT"}:
                     raise ValueError("妖币多空比策略开仓方式无效")
@@ -1371,7 +1379,7 @@ class PaperBot:
                     value = raw_value in {"1", "true", "yes", "on"}
                 else:
                     value = caster(patch[key])
-                if key in {"old_rebound_short_entry_type", "top_account_long_entry_type"}:
+                if key in {"old_rebound_short_entry_type", "pre_start_entry_type", "top_account_long_entry_type"}:
                     value = value.strip().upper()
                 if key in {"top_account_long_leverage", "top_account_long_ratio_limit"}:
                     value = int(value)
@@ -2438,8 +2446,9 @@ class PaperBot:
             execution_side = self.execution_side(original_side, signal.signal_mode)
             reverse_order = execution_side != original_side
             limit_offset = None
-            if signal.signal_mode == "pre_start_long" and reverse_order and execution_side == "SHORT":
-                limit_offset = self.config["pre_start_reverse_limit_offset_pct"]
+            if signal.signal_mode == "pre_start_long":
+                if self.config["pre_start_entry_type"] == "LIMIT":
+                    limit_offset = self.config["pre_start_limit_offset_pct"]
             elif (signal.signal_mode == "old_rebound_short"
                   or (signal.signal_mode == "top_account_long" and execution_side == "LONG")):
                 if self.config[f"{signal.signal_mode}_entry_type"] == "LIMIT":
