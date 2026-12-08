@@ -76,6 +76,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "volume_spike_ratio": 1.5,
     "old_rebound_short_reverse_orders_enabled": False,
     "pre_start_long_reverse_orders_enabled": False,
+    "pre_start_reverse_limit_offset_pct": 5.0,
     "signal_score_threshold": 4.0,
     "market_confirm_min_score": 7.0,
     "short_market_confirm_min_score": 7.5,
@@ -634,6 +635,10 @@ class PaperBot:
         config["old_rebound_short_entry_type"] = entry_type if entry_type in {"MARKET", "LIMIT"} else "MARKET"
         offset = fnum(config.get("old_rebound_short_limit_offset_pct"), -1)
         config["old_rebound_short_limit_offset_pct"] = offset if offset >= 0 else 5.0
+        offset = fnum(config["pre_start_reverse_limit_offset_pct"], -1)
+        config["pre_start_reverse_limit_offset_pct"] = (
+            offset if offset >= 0 else DEFAULT_CONFIG["pre_start_reverse_limit_offset_pct"]
+        )
         entry_type = str(config["top_account_long_entry_type"]).strip().upper()
         config["top_account_long_entry_type"] = entry_type if entry_type in {"MARKET", "LIMIT"} else "MARKET"
         offset = fnum(config["top_account_long_limit_offset_pct"], -1)
@@ -1296,6 +1301,7 @@ class PaperBot:
             "max_new_positions_per_scan": int,
             "old_rebound_short_reverse_orders_enabled": str,
             "pre_start_long_reverse_orders_enabled": str,
+            "pre_start_reverse_limit_offset_pct": float,
             "blocked_symbols": str,
             "live_trading_enabled": str,
             "square_publish_enabled": str,
@@ -1348,6 +1354,9 @@ class PaperBot:
             if "old_rebound_short_limit_offset_pct" in patch:
                 if fnum(patch["old_rebound_short_limit_offset_pct"], -1) < 0:
                     raise ValueError("老币反弹限价偏移须为非负的有效数字")
+            if "pre_start_reverse_limit_offset_pct" in patch:
+                if fnum(patch["pre_start_reverse_limit_offset_pct"], -1) < 0:
+                    raise ValueError("预启动反向限价上涨偏移须为非负的有效数字")
             if "top_account_long_entry_type" in patch:
                 if str(patch["top_account_long_entry_type"]).strip().upper() not in {"MARKET", "LIMIT"}:
                     raise ValueError("妖币多空比策略开仓方式无效")
@@ -2421,16 +2430,20 @@ class PaperBot:
         if margin <= 0:
             raise RuntimeError(f"{self.exchange_label()} 可用 USDT 余额不足")
         futures = self.exchange_config()
+        original_side = str(signal.side).upper()
         with self.lock:
             stop_trigger_price_type = self.config["stop_loss_trigger_price_type"]
             take_trigger_price_type = self.config["take_profit_trigger_price_type"]
             exchange_mode = self.exchange_mode()
-            entry_prefix = "top_account_long" if signal.signal_mode == "top_account_long" else "old_rebound_short"
-            limit_offset = self.config[f"{entry_prefix}_limit_offset_pct"]
-            limit_enabled = self.config[f"{entry_prefix}_entry_type"] == "LIMIT"
-        original_side = str(signal.side).upper()
-        execution_side = self.execution_side(original_side, signal.signal_mode)
-        reverse_order = execution_side != original_side
+            execution_side = self.execution_side(original_side, signal.signal_mode)
+            reverse_order = execution_side != original_side
+            limit_offset = None
+            if signal.signal_mode == "pre_start_long" and reverse_order and execution_side == "SHORT":
+                limit_offset = self.config["pre_start_reverse_limit_offset_pct"]
+            elif (signal.signal_mode == "old_rebound_short"
+                  or (signal.signal_mode == "top_account_long" and execution_side == "LONG")):
+                if self.config[f"{signal.signal_mode}_entry_type"] == "LIMIT":
+                    limit_offset = self.config[f"{signal.signal_mode}_limit_offset_pct"]
         if reverse_order:
             signal.decision_steps.append(
                 f"反向订单：原策略{self.side_cn(original_side)}，实际开{self.side_cn(execution_side)}"
@@ -2460,10 +2473,7 @@ class PaperBot:
         else:
             stop_roi_pct = float(self.config.get("stop_loss_roi_pct", 86.0))
             take_roi_pct = float(self.config.get("take_profit_roi_pct", 90.0))
-        if limit_enabled and (
-            signal.signal_mode == "old_rebound_short"
-            or (signal.signal_mode == "top_account_long" and execution_side == "LONG")
-        ):
+        if limit_offset is not None:
             return self.submit_limit_entry(
                 signal, symbol_info, sizing, notional, leverage, margin_type, exchange_mode, execution_side,
                 limit_offset, stop_roi_pct, take_roi_pct, stop_trigger_price_type, take_trigger_price_type,
@@ -2642,7 +2652,7 @@ class PaperBot:
         lower, upper = (stop_price, take_price) if side == "LONG" else (take_price, stop_price)
         if not 0 < fnum(lower) < base < fnum(upper) or fnum(qty) <= 0:
             raise RuntimeError("限价单数量或止盈止损价格无效，未提交开仓")
-        prefix = "tal" if signal.signal_mode == "top_account_long" else "orl"
+        prefix = {"top_account_long": "tal", "pre_start_long": "psl"}.get(signal.signal_mode, "orl")
         client_id = f"{prefix}-{uuid4().hex[:24]}"
         entry = {
             "client_id": client_id, "execution_mode": exchange_mode, "symbol": signal.symbol,

@@ -342,9 +342,8 @@ class ReverseOrdersTest(unittest.TestCase):
         for mode in ("strong_momentum", "tradfi_us_equity", "top_account_long"):
             self.assertEqual(bot.execution_side("LONG", mode), "LONG")
 
-    def test_reverse_orders_flip_entry_and_protection_order_sides(self):
+    def test_pre_start_without_reverse_keeps_market_order_and_long_protection(self):
         bot = self.make_bot()
-        bot.config["pre_start_long_reverse_orders_enabled"] = True
         bot.config.update({"pre_start_stop_loss_roi_pct": 10, "pre_start_take_profit_roi_pct": 20})
         bot.get_available_balance = lambda: 100.0
         bot.ensure_exchange_settings = lambda symbol, target_leverage, target_margin_type=None: target_leverage
@@ -373,15 +372,14 @@ class ReverseOrdersTest(unittest.TestCase):
             {"margin_usdt": 10.0, "target_leverage": 2, "tier": "fixed", "margin_multiplier": 1.0, "reason": "test"},
         )
 
-        self.assertEqual(calls[0][2]["side"], "SELL")
-        self.assertEqual(calls[0][3], "SHORT")
-        self.assertEqual(calls[1][2]["side"], "BUY")
-        self.assertEqual(calls[2][2]["side"], "BUY")
-        self.assertEqual(record["side"], "SHORT")
+        self.assertEqual((calls[0][2]["type"], calls[0][2]["side"], calls[0][3]), ("MARKET", "BUY", "LONG"))
+        self.assertEqual(calls[1][2]["side"], "SELL")
+        self.assertEqual(calls[2][2]["side"], "SELL")
+        self.assertEqual(record["side"], "LONG")
         self.assertEqual(record["original_side"], "LONG")
-        self.assertTrue(record["reverse_order"])
-        self.assertAlmostEqual(float(record["stop_price"]), 105.0, places=2)
-        self.assertAlmostEqual(float(record["take_profit"]), 90.0, delta=0.01)
+        self.assertFalse(record["reverse_order"])
+        self.assertAlmostEqual(float(record["stop_price"]), 95.0, delta=0.01)
+        self.assertAlmostEqual(float(record["take_profit"]), 110.0, delta=0.01)
 
 
 class PreStartProtectionRoiTest(unittest.TestCase):

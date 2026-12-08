@@ -87,6 +87,58 @@ class OldReboundLimitEntryTest(unittest.TestCase):
         self.assertEqual((entry["original_side"], entry["reverse_order"]), ("SHORT", True))
         self.assertEqual((entry["stop_price"], entry["take_profit"]), ("0.427", "0.522"))
 
+    def test_pre_start_reverse_posts_sell_limit_and_uses_limit_price_after_fill(self):
+        self.signal.signal_mode = "pre_start_long"
+        self.signal.signal_model = "sustained_volume_v1"
+        self.signal.side = "LONG"
+        self.signal.price = 0.98
+        self.bot.latest_contract_price.return_value = 1.0
+        self.bot.update_settings({"pre_start_long_reverse_orders_enabled": "true",
+                                  "pre_start_stop_loss_roi_pct": 25, "pre_start_take_profit_roi_pct": 50,
+                                  "old_rebound_short_entry_type": "MARKET"})
+
+        record = self.submit()
+        request = self.bot.signed_exchange_request_position_aware
+        self.assertTrue(record.get("pending_limit_entry"))
+        request.assert_called_once()
+        method, path, params, side = request.call_args.args
+        self.assertEqual((method, path, side), ("POST", "/fapi/v1/order", "SHORT"))
+        self.assertEqual((params["type"], params["side"], params["price"], params["timeInForce"]),
+                         ("LIMIT", "SELL", "1.05", "GTC"))
+        self.assertIn("已挂单", self.bot.snapshot()["state"]["candidates"][0]["decision_summary"])
+        self.assertFalse(self.bot.state["open_order_history"])
+
+        self.bot.signed_exchange_request = Mock(side_effect=[
+            {"orderId": 10, "status": "FILLED", "executedQty": "14", "avgPrice": "1.06"},
+            [{"symbol": self.signal.symbol, "positionAmt": "-14"}],
+        ])
+        request.reset_mock()
+        request.side_effect = [{"algoId": 31}, {"algoId": 32}]
+        self.bot.reconcile_limit_entries()
+        self.assertEqual([(args[2]["type"], args[2]["triggerPrice"], args[2]["side"], args[3])
+                          for args, _ in request.call_args_list],
+                         [("STOP_MARKET", "1.102", "BUY", "SHORT"),
+                          ("TAKE_PROFIT_MARKET", "0.945", "BUY", "SHORT")])
+        fill = self.bot.state["open_order_history"][0]
+        self.assertEqual((fill["signal_mode"], fill["original_side"], fill["side"], fill["entry_price"], fill["limit_price"]),
+                         ("pre_start_long", "LONG", "SHORT", 1.06, "1.05"))
+        self.assertTrue(fill["reverse_order"])
+
+    def test_pre_start_reverse_uses_saved_custom_offset(self):
+        self.signal.signal_mode = "pre_start_long"
+        self.signal.side = "LONG"
+        self.bot.update_settings({"pre_start_long_reverse_orders_enabled": "true",
+                                  "pre_start_reverse_limit_offset_pct": "7.25"})
+        self.bot.config = self.bot.load_config()
+        self.assertEqual(self.bot.config.get("pre_start_reverse_limit_offset_pct"), 7.25)
+        self.submit()
+        self.assertEqual(self.bot.signed_exchange_request_position_aware.call_args.args[2]["price"], "0.537")
+
+    def test_pre_start_reverse_rejects_invalid_offsets(self):
+        for value in ("-1", "nan", "inf"):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "预启动"):
+                self.bot.update_settings({"pre_start_reverse_limit_offset_pct": value})
+
     def test_pending_symbol_does_not_reach_order_checks_again(self):
         self.submit()
         ticker = {"symbol": self.signal.symbol, "lastPrice": "0.5",
