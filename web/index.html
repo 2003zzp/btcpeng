@@ -175,10 +175,6 @@
               杠杆倍数 (1-20X)
               <input name="leverage" type="number" min="1" max="20" step="1" />
             </label>
-            <label class="settings-check">
-              <input name="reverse_orders_enabled" type="checkbox" />
-              <span>开启反向订单</span>
-            </label>
             <label>
               默认仓位模式（强波动池）
               <select name="margin_type">
@@ -233,7 +229,7 @@
                 <option value="LIMIT">限价单</option>
               </select>
             </label>
-            <label title="仅在老币反弹开空选择限价单时生效；按合约最新成交价向上偏移。">
+            <label title="仅在老币反弹选择限价单时生效；开空向上偏移，反向开多向下偏移。">
               老币反弹限价挂单偏移 (%)
               <input name="old_rebound_short_limit_offset_pct" type="number" min="0" step="any" />
             </label>
@@ -334,9 +330,13 @@
               <input name="pre_start_long_enabled" type="checkbox" />
               <span>启用持续放量做多观察池</span>
             </label>
-            <label class="settings-check" title="默认只观察候选信号。允许自动开仓前需关闭全局反向订单。">
+            <label class="settings-check" title="默认只观察候选信号，开启后才允许自动开仓。">
               <input name="pre_start_volume_auto_trade_enabled" type="checkbox" />
               <span>允许持续放量池自动开仓</span>
+            </label>
+            <label class="settings-check" title="仅影响持续放量池的新订单；做多信号通过后实际开空。">
+              <input name="pre_start_long_reverse_orders_enabled" type="checkbox" />
+              <span>预启动池开启反向订单</span>
             </label>
             <label>
               15m单根最低成交额 (U)
@@ -370,6 +370,10 @@
             <label class="settings-check">
               <input name="old_rebound_short_enabled" type="checkbox" />
               <span>启用老币反弹做空池</span>
+            </label>
+            <label class="settings-check" title="仅影响老币反弹池的新订单；做空信号通过后实际开多。">
+              <input name="old_rebound_short_reverse_orders_enabled" type="checkbox" />
+              <span>老币反弹开启反向订单</span>
             </label>
             <label class="settings-check settings-wide" title="仅豁免老币反弹池的24h涨幅上下限，其他候选和开仓条件照常执行。">
               <input name="old_rebound_whitelist_enabled" type="checkbox" />

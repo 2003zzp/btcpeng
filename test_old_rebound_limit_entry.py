@@ -67,15 +67,25 @@ class OldReboundLimitEntryTest(unittest.TestCase):
         record = restarted.state["open_order_history"][0]
         self.assertEqual((record["quantity"], record["entry_price"]), ("3", 0.54))
 
-    def test_reverse_and_other_strategies_keep_market_entry(self):
-        for mode, reverse in (("strong_momentum", False), ("old_rebound_short", True)):
-            with self.subTest(mode=mode, reverse=reverse):
-                self.signal.signal_mode = mode
-                self.bot.config["reverse_orders_enabled"] = reverse
-                self.bot.signed_exchange_request_position_aware.reset_mock()
-                self.submit()
-                self.assertEqual(self.bot.signed_exchange_request_position_aware.call_args_list[0].args[2]["type"], "MARKET")
+    def test_other_strategies_keep_market_entry(self):
+        self.signal.signal_mode = "strong_momentum"
+        self.bot.config["old_rebound_short_reverse_orders_enabled"] = True
+        self.submit()
+        params = self.bot.signed_exchange_request_position_aware.call_args_list[0].args[2]
+        self.assertEqual((params["type"], params["side"]), ("MARKET", "SELL"))
         self.bot.latest_contract_price.assert_not_called()
+
+    def test_reversed_old_rebound_stays_limit_and_uses_long_protection(self):
+        self.bot.update_settings({"old_rebound_short_reverse_orders_enabled": "true"})
+        record = self.submit()
+        self.assertEqual(record["side"], "LONG")
+        request = self.bot.signed_exchange_request_position_aware
+        _, _, params, side = request.call_args.args
+        self.assertEqual((params["type"], params["side"], params["price"], side),
+                         ("LIMIT", "BUY", "0.475", "LONG"))
+        entry = self.bot.tracked_limit_entries()[0]
+        self.assertEqual((entry["original_side"], entry["reverse_order"]), ("SHORT", True))
+        self.assertEqual((entry["stop_price"], entry["take_profit"]), ("0.427", "0.522"))
 
     def test_pending_symbol_does_not_reach_order_checks_again(self):
         self.submit()
@@ -187,7 +197,8 @@ class OldReboundLimitEntryTest(unittest.TestCase):
         self.use_top_account_signal()
         self.bot.update_settings({"old_rebound_short_entry_type": "MARKET",
                                   "top_account_long_entry_type": "LIMIT",
-                                  "reverse_orders_enabled": "true"})
+                                  "old_rebound_short_reverse_orders_enabled": "true",
+                                  "pre_start_long_reverse_orders_enabled": "true"})
         record = self.submit()
         self.assertTrue(record.get("pending_limit_entry"))
         request = self.bot.signed_exchange_request_position_aware

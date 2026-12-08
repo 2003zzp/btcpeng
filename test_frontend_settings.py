@@ -75,7 +75,7 @@ class FrontendSettingsTest(unittest.TestCase):
     def test_settings_keep_unique_controls_across_hidden_panels(self):
         parser = InputNameParser()
         parser.feed(Path("web/index.html").read_text(encoding="utf-8"))
-        self.assertEqual(len(parser.named_controls), 103)
+        self.assertEqual(len(parser.named_controls), 104)
         self.assertEqual(len(parser.named_controls), len(set(parser.named_controls)))
         self.assertNotIn("old_rebound_short_min_history_days", parser.named_controls)
         self.assertNotIn("trade_direction_mode", parser.named_controls)
@@ -295,13 +295,15 @@ class FrontendSettingsTest(unittest.TestCase):
         parser.feed(html)
         self.assertIn("strong_long_enabled", parser.input_names)
 
-    def test_settings_form_exposes_reverse_orders_toggle(self):
+    def test_settings_form_exposes_only_local_reverse_orders_toggles(self):
         html = Path("web/index.html").read_text(encoding="utf-8")
         parser = InputNameParser()
 
         parser.feed(html)
 
-        self.assertIn("reverse_orders_enabled", parser.input_names)
+        self.assertNotIn("reverse_orders_enabled", parser.input_names)
+        for mode in ("old_rebound_short", "pre_start_long"):
+            self.assertEqual(parser.input_attrs[f"{mode}_reverse_orders_enabled"]["type"], "checkbox")
 
     def test_removed_risk_and_strategy_controls_are_not_displayed(self):
         html = Path("web/index.html").read_text(encoding="utf-8")

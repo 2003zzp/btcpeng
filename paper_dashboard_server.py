@@ -74,7 +74,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "short_24h_change_pct": -7.0,
     "short_term_move_pct": 1.2,
     "volume_spike_ratio": 1.5,
-    "reverse_orders_enabled": False,
+    "old_rebound_short_reverse_orders_enabled": False,
+    "pre_start_long_reverse_orders_enabled": False,
     "signal_score_threshold": 4.0,
     "market_confirm_min_score": 7.0,
     "short_market_confirm_min_score": 7.5,
@@ -594,7 +595,7 @@ class PaperBot:
                 "old_rebound_short_min_history_days",
                 "tradfi_max_stop_distance_pct", "tradfi_reward_risk", "tradfi_symbols",
                 "tradfi_max_spread_pct", "tradfi_min_depth_multiple",
-                "trade_direction_mode",
+                "trade_direction_mode", "reverse_orders_enabled",
             }:
                 config.pop(key)
         if config.get("pre_start_take_profit_roi_pct") is None:
@@ -1293,7 +1294,8 @@ class PaperBot:
             "market_regime_filter_enabled": str,
             "market_regime_min_score": float,
             "max_new_positions_per_scan": int,
-            "reverse_orders_enabled": str,
+            "old_rebound_short_reverse_orders_enabled": str,
+            "pre_start_long_reverse_orders_enabled": str,
             "blocked_symbols": str,
             "live_trading_enabled": str,
             "square_publish_enabled": str,
@@ -1355,7 +1357,7 @@ class PaperBot:
             for key, caster in allowed.items():
                 if key not in patch:
                     continue
-                if key == "top_account_long_enabled" or key in {"square_publish_enabled", "square_publish_on_open", "live_trading_enabled", "market_regime_filter_enabled", "long_structure_confirmation_enabled", "old_rebound_whitelist_enabled", "short_structure_confirmation_enabled", "pre_start_long_enabled", "pre_start_volume_auto_trade_enabled", "old_rebound_short_enabled", "strong_long_enabled", "strong_short_enabled", "take_profit_cooldown_enabled", "reverse_orders_enabled", "tradfi_enabled", "tradfi_auto_trade_enabled", "tradfi_long_enabled", "tradfi_short_enabled"}:
+                if key.endswith("_reverse_orders_enabled") or key == "top_account_long_enabled" or key in {"square_publish_enabled", "square_publish_on_open", "live_trading_enabled", "market_regime_filter_enabled", "long_structure_confirmation_enabled", "old_rebound_whitelist_enabled", "short_structure_confirmation_enabled", "pre_start_long_enabled", "pre_start_volume_auto_trade_enabled", "old_rebound_short_enabled", "strong_long_enabled", "strong_short_enabled", "take_profit_cooldown_enabled", "tradfi_enabled", "tradfi_auto_trade_enabled", "tradfi_long_enabled", "tradfi_short_enabled"}:
                     raw_value = str(patch[key]).strip().lower()
                     value = raw_value in {"1", "true", "yes", "on"}
                 else:
@@ -2272,10 +2274,11 @@ class PaperBot:
     def futures_side(signal_side: str) -> str:
         return "BUY" if signal_side == "LONG" else "SELL"
 
-    def execution_side(self, signal_side: str, signal_mode: str = "") -> str:
+    def execution_side(self, signal_side: str, signal_mode: str) -> str:
         """反向订单只在执行层翻转方向，原始策略信号方向保留供归因。"""
         original_side = str(signal_side).upper()
-        if signal_mode == "top_account_long" or not self.config.get("reverse_orders_enabled", False):
+        if (signal_mode not in {"old_rebound_short", "pre_start_long"}
+                or not self.config.get(f"{signal_mode}_reverse_orders_enabled", False)):
             return original_side
         return "SHORT" if original_side == "LONG" else "LONG"
 
@@ -2457,9 +2460,10 @@ class PaperBot:
         else:
             stop_roi_pct = float(self.config.get("stop_loss_roi_pct", 86.0))
             take_roi_pct = float(self.config.get("take_profit_roi_pct", 90.0))
-        if limit_enabled and (signal.signal_mode, execution_side) in {
-            ("old_rebound_short", "SHORT"), ("top_account_long", "LONG"),
-        }:
+        if limit_enabled and (
+            signal.signal_mode == "old_rebound_short"
+            or (signal.signal_mode == "top_account_long" and execution_side == "LONG")
+        ):
             return self.submit_limit_entry(
                 signal, symbol_info, sizing, notional, leverage, margin_type, exchange_mode, execution_side,
                 limit_offset, stop_roi_pct, take_roi_pct, stop_trigger_price_type, take_trigger_price_type,
@@ -2488,6 +2492,10 @@ class PaperBot:
             < fnum(self.round_price(symbol_info, take_profit))
         ):
             raise RuntimeError("妖币多空比策略初始止盈或止损 ROI 不符合合约价格步长，未提交开仓")
+        if reverse_order:
+            lower, upper = (stop_price, take_profit) if execution_side == "LONG" else (take_profit, stop_price)
+            if not 0 < fnum(self.round_price(symbol_info, lower)) < signal.price < fnum(self.round_price(symbol_info, upper)):
+                raise RuntimeError("反向订单初始止盈或止损 ROI 不符合合约价格步长，未提交开仓")
         qty_text = self.round_quantity(symbol_info, notional / signal.price)
         if fnum(qty_text) <= 0:
             raise RuntimeError(f"{signal.symbol} 计算出的下单数量为 0")
@@ -2606,7 +2614,7 @@ class PaperBot:
         else:
             label = "挂单状态待确认"
         detail = f"{label}：限价 {entry['limit_price']}，订单 {entry.get('entry_order_id') or entry['client_id']}"
-        return {**entry["signal"], "reject_reason": label, "decision_summary": detail,
+        return {**entry["signal"], "side": entry["side"], "reject_reason": label, "decision_summary": detail,
                 "decision_steps": [*entry["signal"]["decision_steps"], detail]}
 
     def submit_limit_entry(
@@ -2638,7 +2646,7 @@ class PaperBot:
         client_id = f"{prefix}-{uuid4().hex[:24]}"
         entry = {
             "client_id": client_id, "execution_mode": exchange_mode, "symbol": signal.symbol,
-            "side": side, "original_side": str(signal.side).upper(), "reverse_order": False,
+            "side": side, "original_side": str(signal.side).upper(), "reverse_order": side != str(signal.side).upper(),
             "time": iso_now(), "submitted_ms": int(time.time() * 1000), "status": "SUBMITTING",
             "signal": {**signal.__dict__, "decision_steps": list(signal.decision_steps)},
             "limit_price": price_text, "quantity": qty, "margin_type": margin_type, "leverage": leverage,
@@ -4157,8 +4165,6 @@ class PaperBot:
             reject = "" if passed else "；".join(f"{s}：{r['reason']}" for s, r in attempts)
             if passed and not self.config.get("tradfi_auto_trade_enabled", False):
                 reject = "股票TradFi观察模式：信号达标，不自动开仓"
-            if passed and self.config.get("reverse_orders_enabled", False):
-                reject = "股票TradFi策略禁止反向订单"
             decision_steps = [f"股票TradFi：{symbol}，优先{modes[0]}，实际{side}",
                               *[f"{s}：{r['reason']}" for s, r in attempts],
                               f"结论：{reject or '通过候选筛选，待开仓前复核'}"]
@@ -4234,7 +4240,7 @@ class PaperBot:
                     continue
                 if (change <= threshold or symbol in symbols or symbol in suppressed
                         or item.get("_crypto_candidate_allowed") is False or symbol in blocked
-                        or self.execution_side("SHORT") in cooldown_sides.get(symbol, set())
+                        or self.execution_side("SHORT", "old_rebound_short") in cooldown_sides.get(symbol, set())
                         or fnum(item.get("quoteVolume")) < minimum_volume):
                     continue
                 symbols.append(symbol)
@@ -4300,7 +4306,7 @@ class PaperBot:
                 in_range = min_change <= change <= max_change
                 symbol = str(item.get("symbol", ""))
                 item_modes = [mode for mode in modes
-                              if self.execution_side("SHORT" if mode == "old_rebound_short" else "LONG")
+                              if self.execution_side("SHORT" if mode == "old_rebound_short" else "LONG", mode)
                               not in cooldown_sides.get(symbol, set())
                               and (in_range or (mode == "old_rebound_short" and self.is_old_rebound_whitelisted(symbol)))]
                 if not item_modes:
@@ -4329,7 +4335,7 @@ class PaperBot:
             change = fnum(item.get("priceChangePercent"))
             volume = fnum(item.get("quoteVolume"))
             candidate_side = "LONG" if change >= 0 else "SHORT"
-            if self.execution_side(candidate_side) in cooldown_sides.get(symbol, set()):
+            if candidate_side in cooldown_sides.get(symbol, set()):
                 continue
             watchlist_side_enabled = strong_long_enabled if change >= 0 else strong_short_enabled
             if (symbol in watchlist and watchlist_side_enabled) or (volume >= min_volume and change_allowed(change)):
@@ -4418,9 +4424,9 @@ class PaperBot:
             trend = str(metrics.get("trend", "neutral"))
             cooling_sides = self.cooldown_sides_by_symbol().get(symbol, set())
             long_available = (self.config.get("strong_long_enabled", True)
-                              and self.execution_side("LONG") not in cooling_sides)
+                              and "LONG" not in cooling_sides)
             short_available = (self.config.get("strong_short_enabled", True)
-                               and self.execution_side("SHORT") not in cooling_sides)
+                               and "SHORT" not in cooling_sides)
 
             long_score, long_reason = self.score_side("LONG", change, short_move, volume_ratio, trend)
             short_score, short_reason = self.score_side("SHORT", change, short_move, volume_ratio, trend)
@@ -4441,8 +4447,8 @@ class PaperBot:
                 reject = "已有持仓"
             elif self.blocked_symbol_reject_reason(symbol):
                 reject = self.blocked_symbol_reject_reason(symbol)
-            elif self.execution_side(side) in cooling_sides:
-                reject = self.stop_loss_cooldown_reason(symbol, self.execution_side(side))
+            elif self.execution_side(side, signal_mode) in cooling_sides:
+                reject = self.stop_loss_cooldown_reason(symbol, self.execution_side(side, signal_mode))
             elif score < score_threshold and not (is_pre_start_long or is_old_rebound_short):
                 reject = f"分数 {score:.1f} 低于阈值 {score_threshold:.1f}"
             elif side == "LONG" and trend == "down" and not is_pre_start_long:
@@ -4479,8 +4485,8 @@ class PaperBot:
                     side, score, reason = "SHORT", short_score, short_reason
                 else:
                     side, score, reason = "LONG", long_score, long_reason
-                if self.execution_side(side) in cooling_sides:
-                    reject = self.stop_loss_cooldown_reason(symbol, self.execution_side(side))
+                if self.execution_side(side, signal_mode) in cooling_sides:
+                    reject = self.stop_loss_cooldown_reason(symbol, self.execution_side(side, signal_mode))
                 elif score < score_threshold and not (is_pre_start_long or is_old_rebound_short):
                     reject = f"分数 {score:.1f} 低于阈值 {score_threshold:.1f}"
                 elif side == "LONG" and trend == "down" and not is_pre_start_long:
@@ -4598,8 +4604,6 @@ class PaperBot:
             if is_pre_start_long and not reject:
                 if not self.config.get("pre_start_volume_auto_trade_enabled", False):
                     reject = "持续放量观察模式：信号达标，不自动开仓"
-                elif self.config.get("reverse_orders_enabled", False):
-                    reject = "持续放量做多池不允许与反向订单同时开仓"
             risk_level = self.classify_signal_risk(
                 score,
                 market_stats["funding_rate_pct"],
@@ -4956,8 +4960,8 @@ class PaperBot:
     def tradfi_open_reject_reason(self, signal: Signal, symbol_info: dict[str, Any]) -> str:
         if not (self.config.get("tradfi_enabled", False) and self.config.get("tradfi_auto_trade_enabled", False)):
             return "股票TradFi自动开仓未启用"
-        if signal.signal_model != "tradfi_us_v1" or self.config.get("reverse_orders_enabled", False):
-            return "股票TradFi信号版本无效或反向订单已开启"
+        if signal.signal_model != "tradfi_us_v1":
+            return "股票TradFi信号版本无效"
         if signal.side not in {"LONG", "SHORT"}:
             return "股票TradFi交易方向无效"
         if not self.config.get(f"tradfi_{signal.side.lower()}_enabled", True):
@@ -5112,9 +5116,6 @@ class PaperBot:
                 if not self.config.get("pre_start_volume_auto_trade_enabled", False):
                     self.update_signal_decision(signal, "持续放量观察模式：禁止开仓", "开仓前复核：持续放量观察模式")
                     continue
-                if self.config.get("reverse_orders_enabled", False):
-                    self.update_signal_decision(signal, "持续放量做多池禁止反向开仓", "开仓前复核：反向订单已开启")
-                    continue
                 if signal.signal_model != "sustained_volume_v1":
                     self.update_signal_decision(signal, "旧预启动策略信号已失效", "开仓前复核：旧策略信号不允许补开")
                     continue
@@ -5151,7 +5152,7 @@ class PaperBot:
                 self.update_signal_decision(signal, reason, f"开仓前复核：{reason}")
                 self.event("risk", f"{signal.symbol} {reason}，跳过")
                 continue
-            if signal.signal_mode == "old_rebound_short" and self.execution_side(signal.side) == "SHORT":
+            if signal.signal_mode == "old_rebound_short" and self.execution_side(signal.side, signal.signal_mode) == "SHORT":
                 try:
                     reason = self.old_rebound_historical_low_reject_reason(signal, market_symbol_info)
                 except Exception as exc:

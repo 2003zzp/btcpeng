@@ -85,7 +85,7 @@ class OldReboundHistoricalLowTest(unittest.TestCase):
     def test_reversed_old_signal_opens_long_without_short_protection(self):
         bot = self.make_bot()
         orders = self.prepare_open(bot)
-        bot.config["reverse_orders_enabled"] = True
+        bot.config["old_rebound_short_reverse_orders_enabled"] = True
         bot.coingecko_historical_low = lambda *_: self.fail("actual long must not use short protection")
         self.assertEqual(bot.open_from_signals([self.signal()]), 1)
         self.assertEqual(orders, ["open"])

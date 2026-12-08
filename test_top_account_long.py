@@ -173,7 +173,8 @@ class TopAccountLongTest(unittest.TestCase):
 
     def test_long_only_even_if_reverse_orders_enabled(self):
         self.enable()
-        self.bot.config["reverse_orders_enabled"] = True
+        self.bot.config.update({"old_rebound_short_reverse_orders_enabled": True,
+                                "pre_start_long_reverse_orders_enabled": True})
         signal = self.evaluate()[0][0]
         self.assertEqual(self.bot.execution_side(signal.side, signal.signal_mode), "LONG")
         self.assertTrue(self.bot.strategy_direction_reject_reason(signal.signal_mode, "SHORT"))

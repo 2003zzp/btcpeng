@@ -324,16 +324,28 @@ class ReverseOrdersTest(unittest.TestCase):
         self.assertAlmostEqual(review["future_return_240m_pct"], -10.0)
         self.assertFalse(review_log_path.exists())
 
-    def test_reverse_orders_setting_can_be_updated(self):
+    def test_reverse_orders_settings_are_independent_and_ignore_legacy_global(self):
         bot = self.make_bot()
-
-        bot.update_settings({"reverse_orders_enabled": "true"})
-
-        self.assertTrue(bot.config["reverse_orders_enabled"])
+        bot.config_path.write_text('{"reverse_orders_enabled": true}', encoding="utf-8")
+        bot.config = bot.load_config()
+        self.assertNotIn("reverse_orders_enabled", bot.config)
+        self.assertEqual(bot.execution_side("SHORT", "old_rebound_short"), "SHORT")
+        self.assertEqual(bot.execution_side("LONG", "pre_start_long"), "LONG")
+        bot.update_settings({"old_rebound_short_reverse_orders_enabled": "true"})
+        self.assertEqual(bot.execution_side("SHORT", "old_rebound_short"), "LONG")
+        self.assertEqual(bot.execution_side("LONG", "pre_start_long"), "LONG")
+        bot.update_settings({"pre_start_long_reverse_orders_enabled": "true",
+                             "old_rebound_short_reverse_orders_enabled": "false"})
+        bot.config = bot.load_config()
+        self.assertEqual(bot.execution_side("SHORT", "old_rebound_short"), "SHORT")
+        self.assertEqual(bot.execution_side("LONG", "pre_start_long"), "SHORT")
+        for mode in ("strong_momentum", "tradfi_us_equity", "top_account_long"):
+            self.assertEqual(bot.execution_side("LONG", mode), "LONG")
 
     def test_reverse_orders_flip_entry_and_protection_order_sides(self):
         bot = self.make_bot()
-        bot.config["reverse_orders_enabled"] = True
+        bot.config["pre_start_long_reverse_orders_enabled"] = True
+        bot.config.update({"pre_start_stop_loss_roi_pct": 10, "pre_start_take_profit_roi_pct": 20})
         bot.get_available_balance = lambda: 100.0
         bot.ensure_exchange_settings = lambda symbol, target_leverage, target_margin_type=None: target_leverage
         bot.exposure_pct = lambda extra_notional=0.0: 0.0
@@ -347,6 +359,7 @@ class ReverseOrdersTest(unittest.TestCase):
 
         bot.signed_exchange_request_position_aware = submit
         signal = self.make_signal()
+        signal.signal_mode = "pre_start_long"
         symbol_info = {
             "filters": [
                 {"filterType": "LOT_SIZE", "stepSize": "0.001"},
@@ -367,8 +380,8 @@ class ReverseOrdersTest(unittest.TestCase):
         self.assertEqual(record["side"], "SHORT")
         self.assertEqual(record["original_side"], "LONG")
         self.assertTrue(record["reverse_order"])
-        self.assertGreater(float(record["stop_price"]), signal.price)
-        self.assertLess(float(record["take_profit"]), signal.price)
+        self.assertAlmostEqual(float(record["stop_price"]), 105.0, places=2)
+        self.assertAlmostEqual(float(record["take_profit"]), 90.0, delta=0.01)
 
 
 class PreStartProtectionRoiTest(unittest.TestCase):
@@ -688,6 +701,9 @@ class ClosedTradeCooldownTest(unittest.TestCase):
                   "quoteVolume": "50000000"}
         candidate = bot.build_candidate_pool([ticker])[0]
         self.assertEqual(candidate["signal_modes"], ["pre_start_long"])
+        bot.update_settings({"old_rebound_short_reverse_orders_enabled": "true",
+                             "pre_start_long_reverse_orders_enabled": "true"})
+        self.assertEqual(bot.build_candidate_pool([ticker])[0]["signal_modes"], ["old_rebound_short"])
         bot.state["trade_history"].append(
             {"symbol": "BTCUSDT", "side": "LONG", "closed_at": server.iso_now(),
              "close_reason": "止盈平仓", "pnl_usdt": 2.0}
@@ -739,12 +755,15 @@ class ClosedTradeCooldownTest(unittest.TestCase):
 
     def test_reverse_order_cooldown_checks_actual_order_side(self):
         bot = self.make_bot()
-        bot.config["reverse_orders_enabled"] = True
+        bot.config.update({"pre_start_long_enabled": True, "pre_start_volume_auto_trade_enabled": True,
+                           "pre_start_long_reverse_orders_enabled": True})
         bot.state["trade_history"] = [
             {"symbol": "BTCUSDT", "side": "SHORT", "closed_at": server.iso_now(),
              "close_reason": "止损平仓", "pnl_usdt": -2.0},
         ]
         signal = ReverseOrdersTest().make_signal()
+        signal.signal_mode = "pre_start_long"
+        signal.signal_model = "sustained_volume_v1"
         bot.get_exchange_symbols = lambda: {signal.symbol: {"symbol": signal.symbol}}
         bot.get_market_exchange_symbols = lambda: {signal.symbol: {
             "underlyingType": "COIN", "contractType": "PERPETUAL"}}
@@ -2605,7 +2624,7 @@ class PreStartVolumeStrategyTest(unittest.TestCase):
         bot = self.make_bot()
         bot.config["pre_start_long_enabled"] = True
         bot.config["market_regime_filter_enabled"] = False
-        bot.config["reverse_orders_enabled"] = True
+        bot.config["pre_start_long_reverse_orders_enabled"] = True
         calls = []
         def fetch(symbol, interval, limit):
             calls.append(interval)
@@ -2628,12 +2647,12 @@ class PreStartVolumeStrategyTest(unittest.TestCase):
         self.assertEqual(signal.analyzer_direction, "持续放量确认")
         self.assertIn("观察", signal.reject_reason)
         self.assertIn("15m", signal.analyzer_reason)
-        bot.config["reverse_orders_enabled"] = False
         bot.config["pre_start_volume_auto_trade_enabled"] = True
         signal = bot.build_signals([ticker], set())[0]
         self.assertEqual(signal.reject_reason, "")
+        self.assertEqual(signal.side, "LONG")
 
-    def test_observation_default_and_reverse_orders_guard_old_pending_signal(self):
+    def test_reverse_toggle_does_not_bypass_observation_or_allow_legacy_signal(self):
         bot = self.make_bot()
         bot.config["pre_start_long_enabled"] = True
         signal = RemovedStrategyControlsTest().make_signal()
@@ -2641,18 +2660,23 @@ class PreStartVolumeStrategyTest(unittest.TestCase):
         signal.side = "LONG"
         bot.get_exchange_symbols = lambda: {signal.symbol: {"symbol": signal.symbol}}
         bot.get_market_exchange_symbols = lambda: {signal.symbol: {"underlyingType": "COIN", "contractType": "PERPETUAL"}}
-        bot.exchange_open_position = lambda *args: self.fail("observation / reverse guard must stop order")
+        bot.exchange_open_position = lambda *args: self.fail("observation or legacy signal must not open")
+        bot.config["pre_start_long_reverse_orders_enabled"] = True
         self.assertEqual(bot.open_from_signals([signal]), 0)
         self.assertIn("观察", signal.reject_reason)
         bot.config["pre_start_volume_auto_trade_enabled"] = True
-        bot.config["reverse_orders_enabled"] = True
-        signal.reject_reason = ""
-        self.assertEqual(bot.open_from_signals([signal]), 0)
-        self.assertIn("反向", signal.reject_reason)
-        bot.config["reverse_orders_enabled"] = False
         signal.reject_reason = ""
         self.assertEqual(bot.open_from_signals([signal]), 0)
         self.assertIn("旧", signal.reject_reason)
+        signal.signal_model = "sustained_volume_v1"
+        signal.reject_reason = ""
+        bot.exchange_open_position = lambda item, _: {
+            "entry_order_id": "1", "side": bot.execution_side(item.side, item.signal_mode), "margin_usdt": 3.0}
+        recorded_sides = []
+        bot.mark_signal_review_opened = lambda _, record: recorded_sides.append(record["side"])
+        bot.publish_square_open_position_async = lambda *_: None
+        self.assertEqual(bot.open_from_signals([signal]), 1)
+        self.assertEqual(recorded_sides, ["SHORT"])
 
     def test_sustained_volume_settings_are_saved_and_signed_24h_floor_is_allowed(self):
         bot = self.make_bot()
