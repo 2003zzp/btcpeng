@@ -450,6 +450,14 @@ function scanStageLabel(stage) {
   return labels[String(stage || "idle")] || String(stage || "-");
 }
 
+function updatePreStartOrderToggles() {
+  const reverse = els.form.elements.pre_start_long_reverse_orders_enabled;
+  const dual = els.form.elements.pre_start_dual_orders_enabled;
+  if (!reverse || !dual) return;
+  reverse.disabled = dual.checked && !reverse.checked;
+  dual.disabled = reverse.checked && !dual.checked;
+}
+
 function render(payload) {
   const { state, metrics, config } = payload;
   const modeLabel = accountModeLabel(config);
@@ -503,6 +511,7 @@ function render(payload) {
     }
   }
 
+  updatePreStartOrderToggles();
   renderOldReboundWhitelist(config.old_rebound_whitelist_symbols || []);
   renderCandidates(state.candidates || []);
   renderCooldowns(state.stop_loss_cooldowns || []);
@@ -1233,6 +1242,12 @@ els.oldReboundWhitelistItems?.addEventListener("click", async (event) => {
   });
 });
 
+els.form.addEventListener("change", (event) => {
+  if (["pre_start_long_reverse_orders_enabled", "pre_start_dual_orders_enabled"].includes(event.target.name)) {
+    updatePreStartOrderToggles();
+  }
+});
+
 els.form.addEventListener("submit", async (event) => {
   event.preventDefault();
   await runAction(els.form.querySelector("button[type='submit']"), "正在保存参数...", "参数已保存", async () => {
@@ -1240,6 +1255,9 @@ els.form.addEventListener("submit", async (event) => {
     const previousLiveTradingEnabled = Boolean(currentState?.config?.live_trading_enabled);
     for (const input of els.form.querySelectorAll("input[type='checkbox']")) {
       data[input.name] = input.checked ? "true" : "false";
+    }
+    if (data.pre_start_dual_orders_enabled === "true" && data.pre_start_long_reverse_orders_enabled === "true") {
+      throw new Error("预启动双向订单和反向订单不能同时开启");
     }
     if (data.live_trading_enabled === "true" && !previousLiveTradingEnabled) {
       const ok = window.confirm("确认启动实盘交易？开启后机器人会使用 BINANCE_LIVE_API_KEY 在币安实盘合约账户真实下单。");

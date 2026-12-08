@@ -75,7 +75,7 @@ class FrontendSettingsTest(unittest.TestCase):
     def test_settings_keep_unique_controls_across_hidden_panels(self):
         parser = InputNameParser()
         parser.feed(Path("web/index.html").read_text(encoding="utf-8"))
-        self.assertEqual(len(parser.named_controls), 106)
+        self.assertEqual(len(parser.named_controls), 107)
         self.assertEqual(len(parser.named_controls), len(set(parser.named_controls)))
         self.assertNotIn("old_rebound_short_min_history_days", parser.named_controls)
         self.assertNotIn("trade_direction_mode", parser.named_controls)
@@ -305,6 +305,7 @@ class FrontendSettingsTest(unittest.TestCase):
         for mode in ("old_rebound_short", "pre_start_long"):
             self.assertEqual(parser.input_attrs[f"{mode}_reverse_orders_enabled"]["type"], "checkbox")
         self.assertIn("pre_start_entry_type", parser.select_names)
+        self.assertEqual(parser.input_attrs.get("pre_start_dual_orders_enabled", {}).get("type"), "checkbox")
         self.assertNotIn("pre_start_reverse_limit_offset_pct", parser.input_names)
         offset = parser.input_attrs.get("pre_start_limit_offset_pct", {})
         self.assertEqual((offset.get("type"), offset.get("step")), ("number", "any"))

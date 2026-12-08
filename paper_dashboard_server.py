@@ -26,7 +26,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_CEILING, ROUND_DOWN
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -76,6 +76,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "volume_spike_ratio": 1.5,
     "old_rebound_short_reverse_orders_enabled": False,
     "pre_start_long_reverse_orders_enabled": False,
+    "pre_start_dual_orders_enabled": False,
     "pre_start_entry_type": "MARKET",
     "pre_start_limit_offset_pct": 5.0,
     "signal_score_threshold": 4.0,
@@ -638,6 +639,8 @@ class PaperBot:
         config["old_rebound_short_limit_offset_pct"] = offset if offset >= 0 else 5.0
         if "pre_start_entry_type" not in saved_config and config["pre_start_long_reverse_orders_enabled"]:
             config["pre_start_entry_type"] = "LIMIT"
+        if config["pre_start_long_reverse_orders_enabled"]:
+            config["pre_start_dual_orders_enabled"] = False
         entry_type = str(config["pre_start_entry_type"]).strip().upper()
         config["pre_start_entry_type"] = entry_type if entry_type in {"MARKET", "LIMIT"} else "MARKET"
         legacy_offset = config.pop("pre_start_reverse_limit_offset_pct", DEFAULT_CONFIG["pre_start_limit_offset_pct"])
@@ -871,11 +874,14 @@ class PaperBot:
         self.save_signal_review_state(review_state)
 
     def mark_signal_review_opened(self, signal: Signal, record: dict[str, Any]) -> None:
-        review_id = self.signal_review_id(int(self.state.get("scan_count", 0)), signal.symbol, signal.signal_mode)
+        review_id = record.get("signal_review_id") or self.signal_review_id(
+            int(self.state.get("scan_count", 0)), signal.symbol, signal.signal_mode
+        )
         review_state = self.load_signal_review_state()
         item = review_state.setdefault("signals", {}).get(review_id)
         if not item:
             item = self.signal_review_payload(signal, int(self.state.get("scan_count", 0)), str(self.state.get("last_scan_at") or iso_now()))
+            item["id"] = review_id
             review_state["signals"][review_id] = item
         item.update(
             {
@@ -1305,6 +1311,7 @@ class PaperBot:
             "max_new_positions_per_scan": int,
             "old_rebound_short_reverse_orders_enabled": str,
             "pre_start_long_reverse_orders_enabled": str,
+            "pre_start_dual_orders_enabled": str,
             "pre_start_entry_type": str,
             "pre_start_limit_offset_pct": float,
             "blocked_symbols": str,
@@ -1371,12 +1378,16 @@ class PaperBot:
             if "top_account_long_limit_offset_pct" in patch:
                 if not 0 <= fnum(patch["top_account_long_limit_offset_pct"], -1) < 100:
                     raise ValueError("妖币限价回调须为非负且小于 100%，否则无法计算有效买入价")
+            pre_start_toggles = ("pre_start_dual_orders_enabled", "pre_start_long_reverse_orders_enabled")
+            enabled_values = {"1", "true", "yes", "on"}
+            if all(str(patch.get(key, self.config[key])).strip().lower() in enabled_values for key in pre_start_toggles):
+                raise ValueError("预启动双向订单和反向订单不能同时开启")
             for key, caster in allowed.items():
                 if key not in patch:
                     continue
-                if key.endswith("_reverse_orders_enabled") or key == "top_account_long_enabled" or key in {"square_publish_enabled", "square_publish_on_open", "live_trading_enabled", "market_regime_filter_enabled", "long_structure_confirmation_enabled", "old_rebound_whitelist_enabled", "short_structure_confirmation_enabled", "pre_start_long_enabled", "pre_start_volume_auto_trade_enabled", "old_rebound_short_enabled", "strong_long_enabled", "strong_short_enabled", "take_profit_cooldown_enabled", "tradfi_enabled", "tradfi_auto_trade_enabled", "tradfi_long_enabled", "tradfi_short_enabled"}:
+                if key in pre_start_toggles or key.endswith("_reverse_orders_enabled") or key == "top_account_long_enabled" or key in {"square_publish_enabled", "square_publish_on_open", "live_trading_enabled", "market_regime_filter_enabled", "long_structure_confirmation_enabled", "old_rebound_whitelist_enabled", "short_structure_confirmation_enabled", "pre_start_long_enabled", "pre_start_volume_auto_trade_enabled", "old_rebound_short_enabled", "strong_long_enabled", "strong_short_enabled", "take_profit_cooldown_enabled", "tradfi_enabled", "tradfi_auto_trade_enabled", "tradfi_long_enabled", "tradfi_short_enabled"}:
                     raw_value = str(patch[key]).strip().lower()
-                    value = raw_value in {"1", "true", "yes", "on"}
+                    value = raw_value in enabled_values
                 else:
                     value = caster(patch[key])
                 if key in {"old_rebound_short_entry_type", "pre_start_entry_type", "top_account_long_entry_type"}:
@@ -1817,7 +1828,7 @@ class PaperBot:
             open_record = self.find_open_record_for_position(str(item.get("symbol", "")), side, open_history)
             positions.append(
                 {
-                    "id": f"binance-{item.get('symbol')}",
+                    "id": f"binance-{item.get('symbol')}-{side}",
                     "symbol": item.get("symbol"),
                     "side": side,
                     "entry_price": entry,
@@ -2164,6 +2175,9 @@ class PaperBot:
         for trade in sorted(trades, key=lambda item: fnum(item.get("time"))):
             if str(trade.get("side", "")).upper() != close_side:
                 continue
+            position_side = str(trade.get("positionSide", "")).upper()
+            if position_side in {"LONG", "SHORT"} and position_side != pos.get("side"):
+                continue
             if opened_ms and fnum(trade.get("time")) < opened_ms:
                 continue
             qty = abs(fnum(first_present(trade, ["qty", "executedQty"])))
@@ -2189,11 +2203,11 @@ class PaperBot:
         current_positions: list[dict[str, Any]],
         reconciled_ids: set[str],
     ) -> list[dict[str, Any]]:
-        current_symbols = {str(pos.get("symbol", "")) for pos in current_positions}
+        current_sides = {(pos.get("symbol"), pos.get("side")) for pos in current_positions}
         closed_records = []
         for pos in previous_positions:
             symbol = str(pos.get("symbol", ""))
-            if not symbol or symbol in current_symbols:
+            if not symbol or (symbol, pos.get("side")) in current_sides:
                 continue
             close_id = f"{symbol}-{pos.get('side')}-{pos.get('entry_price')}-{pos.get('quantity')}-{pos.get('opened_at')}"
             if close_id in reconciled_ids:
@@ -2335,6 +2349,8 @@ class PaperBot:
         params: dict[str, Any],
         signal_side: str,
     ) -> Any:
+        if "positionSide" in params:
+            return self.signed_exchange_request(method, path, params)
         payload = {**params, **self.position_side_params(signal_side)}
         try:
             return self.signed_exchange_request(method, path, payload)
@@ -2431,9 +2447,9 @@ class PaperBot:
         sizing = self.position_plan(signal, self.get_available_balance())
         return self.exchange_open_position_with_sizing(signal, symbol_info, sizing)
 
-    def exchange_open_position_with_sizing(self, signal: Signal, symbol_info: dict[str, Any], sizing: dict[str, Any]) -> dict[str, Any] | None:
+    def exchange_open_position_with_sizing(self, signal: Signal, symbol_info: dict[str, Any], sizing: dict[str, Any],
+                                          *, prepared_hedge: dict[str, Any] | None = None) -> dict[str, Any] | None:
         """按仓位计划开仓；限价单成交后由挂单同步流程补保护单。"""
-        available = self.get_available_balance()
         margin = fnum(sizing.get("margin_usdt"))
         if margin <= 0:
             raise RuntimeError(f"{self.exchange_label()} 可用 USDT 余额不足")
@@ -2458,18 +2474,17 @@ class PaperBot:
                 f"反向订单：原策略{self.side_cn(original_side)}，实际开{self.side_cn(execution_side)}"
             )
         margin_type = str(sizing.get("margin_type") or self.margin_type_for_signal(signal)).upper()
-        leverage = float(self.ensure_exchange_settings(
+        leverage = prepared_hedge["leverage"] if prepared_hedge else float(self.ensure_exchange_settings(
             signal.symbol,
             int(sizing.get("target_leverage", self.config.get("leverage", 3))),
             target_margin_type=margin_type,
         ))
         notional = margin * leverage * float(futures.get("quantity_safety_factor", 0.98))
-        open_symbols = {pos.get("symbol") for pos in self.state.get("positions", [])}
-        reserved = sum(fnum(row.get("notional_usdt")) for row in self.tracked_limit_entries()
-                       if row["symbol"] not in open_symbols)
-        if self.exposure_pct(extra_notional=notional + reserved) > float(self.config.get("max_exposure_pct", 65.0)):
-            self.event("risk", "仓位敞口达到上限，本轮停止新增持仓")
-            return None
+        if not prepared_hedge:
+            reserved = sum(fnum(row.get("notional_usdt")) for row in self.unrepresented_limit_entries())
+            if self.exposure_pct(extra_notional=notional + reserved) > float(self.config.get("max_exposure_pct", 65.0)):
+                self.event("risk", "仓位敞口达到上限，本轮停止新增持仓")
+                return None
         independent_roi = signal.signal_mode in {"pre_start_long", "tradfi_us_equity", "top_account_long"}
         if signal.signal_mode in {"pre_start_long", "top_account_long"}:
             prefix = "pre_start" if signal.signal_mode == "pre_start_long" else "top_account_long"
@@ -2482,12 +2497,21 @@ class PaperBot:
         else:
             stop_roi_pct = float(self.config.get("stop_loss_roi_pct", 86.0))
             take_roi_pct = float(self.config.get("take_profit_roi_pct", 90.0))
-        if limit_offset is not None:
+        if prepared_hedge:
+            execution_side = original_side
+            reverse_order = False
+            exchange_mode = prepared_hedge["exchange_mode"]
+            stop_trigger_price_type = prepared_hedge["stop_trigger"]
+            take_trigger_price_type = prepared_hedge["take_trigger"]
+            stop_roi_pct = prepared_hedge["stop_roi"]
+            take_roi_pct = prepared_hedge["take_roi"]
+            stop_price, take_profit, qty_text = prepared_hedge["prices"][execution_side]
+        elif limit_offset is not None:
             return self.submit_limit_entry(
                 signal, symbol_info, sizing, notional, leverage, margin_type, exchange_mode, execution_side,
                 limit_offset, stop_roi_pct, take_roi_pct, stop_trigger_price_type, take_trigger_price_type,
             )
-        if not independent_roi and not reverse_order and fnum(signal.planned_stop_price) > 0 and fnum(signal.planned_take_profit_price) > 0:
+        elif not independent_roi and not reverse_order and fnum(signal.planned_stop_price) > 0 and fnum(signal.planned_take_profit_price) > 0:
             stop_price = fnum(signal.planned_stop_price)
             take_profit = fnum(signal.planned_take_profit_price)
         else:
@@ -2500,7 +2524,7 @@ class PaperBot:
             else:
                 stop_price = signal.price * (1.0 + stop_pct)
                 take_profit = signal.price * (1.0 - take_pct)
-        if independent_roi and (
+        if independent_roi and not prepared_hedge and (
             stop_price <= 0 or take_profit <= 0
             or fnum(self.round_price(symbol_info, stop_price)) <= 0
             or fnum(self.round_price(symbol_info, take_profit)) <= 0
@@ -2515,24 +2539,50 @@ class PaperBot:
             lower, upper = (stop_price, take_profit) if execution_side == "LONG" else (take_profit, stop_price)
             if not 0 < fnum(self.round_price(symbol_info, lower)) < signal.price < fnum(self.round_price(symbol_info, upper)):
                 raise RuntimeError("反向订单初始止盈或止损 ROI 不符合合约价格步长，未提交开仓")
-        qty_text = self.round_quantity(symbol_info, notional / signal.price)
+        if not prepared_hedge:
+            qty_text = self.round_quantity(symbol_info, notional / signal.price)
         if fnum(qty_text) <= 0:
             raise RuntimeError(f"{signal.symbol} 计算出的下单数量为 0")
-        entry_order = self.signed_exchange_request_position_aware(
-            "POST",
-            "/fapi/v1/order",
-            {
-                "symbol": signal.symbol,
-                "side": self.futures_side(execution_side),
-                "type": "MARKET",
-                "quantity": qty_text,
-            },
-            execution_side,
-        )
+        hedge_params = {"positionSide": execution_side} if prepared_hedge else {}
+        market_client_id = f"psm-{uuid4().hex[:24]}" if prepared_hedge else ""
+        market_params = {
+            "symbol": signal.symbol, "side": self.futures_side(execution_side),
+            "type": "MARKET", "quantity": qty_text, **hedge_params,
+        }
+        if prepared_hedge:
+            market_params.update(newClientOrderId=market_client_id, newOrderRespType="RESULT")
+        try:
+            entry_order = self.signed_exchange_request_position_aware(
+                "POST", "/fapi/v1/order", market_params, execution_side,
+            )
+        except (RuntimeError, OSError) as exc:
+            if not prepared_hedge:
+                raise
+            try:
+                entry_order = self.signed_exchange_request(
+                    "GET", "/fapi/v1/order", {"symbol": signal.symbol, "origClientOrderId": market_client_id},
+                )
+            except (RuntimeError, OSError):
+                raise RuntimeError(f"市价成交未确认，请按客户订单号 {market_client_id} 核对：{exc}") from exc
 
+        if prepared_hedge:
+            filled_qty = fnum(entry_order.get("executedQty"))
+            if not entry_order.get("orderId") or filled_qty <= 0:
+                raise RuntimeError(f"市价成交未确认，请按客户订单号 {market_client_id} 核对")
+            qty_text = str(entry_order["executedQty"])
         stop_order: dict[str, Any] = {}
         take_order: dict[str, Any] = {}
         try:
+            if prepared_hedge:
+                fill_price = fnum(entry_order.get("avgPrice")) or signal.price
+                direction = 1 if execution_side == "LONG" else -1
+                base = Decimal(str(fill_price))
+                roi_scale = Decimal(str(leverage)) * 100
+                stop_price = base * (1 - direction * Decimal(str(stop_roi_pct)) / roi_scale)
+                take_profit = base * (1 + direction * Decimal(str(take_roi_pct)) / roi_scale)
+                lower, upper = (stop_price, take_profit) if direction == 1 else (take_profit, stop_price)
+                if not 0 < fnum(self.round_price(symbol_info, lower)) < fill_price < fnum(self.round_price(symbol_info, upper)):
+                    raise RuntimeError("市价实际成交后的保护价不符合合约价格步长")
             stop_order = self.signed_exchange_request_position_aware(
                 "POST",
                 "/fapi/v1/algoOrder",
@@ -2544,6 +2594,8 @@ class PaperBot:
                     "triggerPrice": self.round_price(symbol_info, stop_price),
                     "closePosition": "true",
                     "workingType": stop_trigger_price_type,
+                    **hedge_params,
+                    **({"clientAlgoId": f"{market_client_id}-sl"} if prepared_hedge else {}),
                 },
                 execution_side,
             )
@@ -2558,9 +2610,13 @@ class PaperBot:
                     "triggerPrice": self.round_price(symbol_info, take_profit),
                     "closePosition": "true",
                     "workingType": take_trigger_price_type,
+                    **hedge_params,
+                    **({"clientAlgoId": f"{market_client_id}-tp"} if prepared_hedge else {}),
                 },
                 execution_side,
             )
+            if prepared_hedge and (not stop_order.get("algoId") or not take_order.get("algoId")):
+                raise RuntimeError("交易所未确认完整市价保护单")
         except Exception as exc:
             self.event("error", f"{signal.symbol} 已开仓但保护单提交失败：{exc}")
             # 市价单已经成交，不能当作普通开仓失败；优先尝试反向市价平掉裸仓。
@@ -2568,7 +2624,10 @@ class PaperBot:
                 self.signed_exchange_request_position_aware(
                     "POST",
                     "/fapi/v1/order",
-                    self.market_close_order_params(signal.symbol, execution_side, qty_text),
+                    ({"symbol": signal.symbol, "side": self.close_side(execution_side),
+                      "type": "MARKET", "quantity": qty_text, "newClientOrderId": f"{market_client_id}-exit",
+                      **hedge_params} if prepared_hedge
+                     else self.market_close_order_params(signal.symbol, execution_side, qty_text)),
                     execution_side,
                 )
                 self.event("risk", f"{signal.symbol} 保护单失败，已提交紧急平仓")
@@ -2578,7 +2637,7 @@ class PaperBot:
 
         record = {
             "time": iso_now(),
-            "execution_mode": self.exchange_mode(),
+            "execution_mode": exchange_mode,
             "symbol": signal.symbol,
             "side": execution_side,
             "original_side": original_side,
@@ -2600,7 +2659,7 @@ class PaperBot:
             "take_profit_trigger_price_type": take_trigger_price_type,
             "trigger_reason": signal.trigger_reason,
             "score": signal.score,
-            "entry_price": signal.price,
+            "entry_price": (fnum(entry_order.get("avgPrice")) or signal.price) if prepared_hedge else signal.price,
             "analyzer_direction": signal.analyzer_direction,
             "analyzer_confidence_pct": signal.analyzer_confidence_pct,
             "analyzer_reason": signal.analyzer_reason,
@@ -2608,7 +2667,8 @@ class PaperBot:
             "signal_heat_level": signal.signal_heat_level,
             "decision_summary": signal.decision_summary,
             "decision_steps": list(signal.decision_steps),
-            "signal_review_id": self.signal_review_id(int(self.state.get("scan_count", 0)), signal.symbol, signal.signal_mode),
+            "signal_review_id": (prepared_hedge["review_id"] + f"-{execution_side.lower()}" if prepared_hedge
+                                 else self.signal_review_id(int(self.state.get("scan_count", 0)), signal.symbol, signal.signal_mode)),
         }
         if independent_roi:
             record["stop_loss_roi_pct"] = stop_roi_pct
@@ -2622,6 +2682,12 @@ class PaperBot:
             return [dict(row) for row in self.state["old_rebound_limit_entries"].values()
                     if self.record_belongs_to_current_exchange(row)]
 
+    def unrepresented_limit_entries(self) -> list[dict[str, Any]]:
+        positions = {(pos.get("symbol"), pos.get("side")) for pos in self.state.get("positions", [])}
+        return [row for row in self.tracked_limit_entries()
+                if (row["symbol"], row["side"]) not in positions
+                and (row["symbol"], None) not in positions]
+
     @staticmethod
     def limit_entry_candidate(entry: dict[str, Any]) -> dict[str, Any]:
         if entry["status"] == "PROTECTED":
@@ -2633,6 +2699,8 @@ class PaperBot:
         else:
             label = "挂单状态待确认"
         detail = f"{label}：限价 {entry['limit_price']}，订单 {entry.get('entry_order_id') or entry['client_id']}"
+        if entry.get("pair_warning"):
+            detail = f"{detail}；{entry['pair_warning']}"
         return {**entry["signal"], "side": entry["side"], "reject_reason": label, "decision_summary": detail,
                 "decision_steps": [*entry["signal"]["decision_steps"], detail]}
 
@@ -2642,6 +2710,16 @@ class PaperBot:
         offset: float, stop_roi: float, take_roi: float, stop_trigger: str, take_trigger: str,
     ) -> dict[str, Any]:
         current = fnum(self.latest_contract_price(signal.symbol))
+        entry = self.prepare_limit_entry(signal, symbol_info, sizing, notional, leverage, margin_type, exchange_mode,
+                                         side, offset, stop_roi, take_roi, stop_trigger, take_trigger, current)
+        return self.send_limit_entry(entry)
+
+    def prepare_limit_entry(
+        self, signal: Signal, symbol_info: dict[str, Any], sizing: dict[str, Any],
+        notional: float, leverage: float, margin_type: str, exchange_mode: str, side: str,
+        offset: float, stop_roi: float, take_roi: float, stop_trigger: str, take_trigger: str, current: float,
+        hedge_group: str = "",
+    ) -> dict[str, Any]:
         if current <= 0:
             raise RuntimeError("合约最新价无效，未提交限价单")
         tick = Decimal(str(self.get_symbol_filter(symbol_info, "PRICE_FILTER").get("tickSize", "0.00000001")))
@@ -2663,7 +2741,8 @@ class PaperBot:
             raise RuntimeError("限价单数量或止盈止损价格无效，未提交开仓")
         prefix = {"top_account_long": "tal", "pre_start_long": "psl"}.get(signal.signal_mode, "orl")
         client_id = f"{prefix}-{uuid4().hex[:24]}"
-        entry = {
+        review_id = self.signal_review_id(int(self.state.get("scan_count", 0)), signal.symbol, signal.signal_mode)
+        return {
             "client_id": client_id, "execution_mode": exchange_mode, "symbol": signal.symbol,
             "side": side, "original_side": str(signal.side).upper(), "reverse_order": side != str(signal.side).upper(),
             "time": iso_now(), "submitted_ms": int(time.time() * 1000), "status": "SUBMITTING",
@@ -2674,32 +2753,45 @@ class PaperBot:
             "stop_price": stop_price, "take_profit": take_price,
             "stop_loss_roi_pct": stop_roi, "take_profit_roi_pct": take_roi,
             "stop_loss_trigger_price_type": stop_trigger, "take_profit_trigger_price_type": take_trigger,
-            "signal_review_id": self.signal_review_id(int(self.state.get("scan_count", 0)), signal.symbol, signal.signal_mode),
+            "signal_review_id": f"{review_id}-{side.lower()}" if hedge_group else review_id,
+            **({"hedge_group": hedge_group} if hedge_group else {}),
         }
+
+    def send_limit_entry(self, entry: dict[str, Any]) -> dict[str, Any]:
+        symbol, side, client_id = entry["symbol"], entry["side"], entry["client_id"]
+        price_text, qty = entry["limit_price"], entry["quantity"]
+        hedge_group = entry.get("hedge_group")
         with self.limit_entry_lock:
             with self.lock:
-                if self.exchange_mode() != exchange_mode:
+                if self.exchange_mode() != entry["execution_mode"]:
                     raise RuntimeError("交易账户已切换，未提交限价单")
-                if any(row["symbol"] == signal.symbol for row in self.tracked_limit_entries()):
+                if any(row["symbol"] == symbol
+                       and (not hedge_group or row.get("hedge_group") != hedge_group or row["side"] == side)
+                       for row in self.tracked_limit_entries()):
                     raise RuntimeError("此币种已有待处理的限价开仓单")
                 self.state["old_rebound_limit_entries"][client_id] = entry
                 self.persist()
             try:
                 response = self.signed_exchange_request_position_aware(
                     "POST", "/fapi/v1/order",
-                    {"symbol": signal.symbol, "side": self.futures_side(side), "type": "LIMIT", "timeInForce": "GTC",
-                     "quantity": qty, "price": price_text, "newClientOrderId": client_id},
+                    {"symbol": symbol, "side": self.futures_side(side), "type": "LIMIT", "timeInForce": "GTC",
+                     "quantity": qty, "price": price_text, "newClientOrderId": client_id,
+                     **({"positionSide": side} if hedge_group else {})},
                     side,
                 )
+                if hedge_group and (not response.get("orderId") or response.get("status") in {
+                    "REJECTED", "EXPIRED", "EXPIRED_IN_MATCH", "CANCELED",
+                }):
+                    raise RuntimeError("交易所未确认有效挂单")
                 with self.lock:
                     entry["entry_order_id"] = response.get("orderId")
                     entry["status"] = str(response.get("status") or "NEW")
                     entry["filled_qty"] = fnum(response.get("executedQty"))
-                    self.event("info", f"{signal.symbol} 已挂{self.side_cn(side)}单，限价 {price_text}")
+                    self.event("info", f"{symbol} 已挂{self.side_cn(side)}单，限价 {price_text}")
                     self.persist()
             except Exception as exc:
                 with self.lock:
-                    self.event("warn", f"{signal.symbol} 限价单提交结果待核对：{exc}")
+                    self.event("warn", f"{symbol} 限价单提交结果待核对：{exc}")
                     self.persist()
         return {"pending_limit_entry": True, **self.limit_entry_candidate(entry)}
 
@@ -2804,10 +2896,14 @@ class PaperBot:
         with self.lock:
             stored["exit_attempted"] = True
             self.persist()
+        if entry.get("hedge_group"):
+            params = {"symbol": entry["symbol"], "side": self.close_side(entry["side"]),
+                      "type": "MARKET", "quantity": format(qty, "f"), "positionSide": entry["side"]}
+        else:
+            params = self.market_close_order_params(entry["symbol"], entry["side"], format(qty, "f"))
         self.signed_exchange_request_position_aware(
             "POST", "/fapi/v1/order",
-            {**self.market_close_order_params(entry["symbol"], entry["side"], format(qty, "f")),
-             "newClientOrderId": close_client_id},
+            {**params, "newClientOrderId": close_client_id},
             entry["side"],
         )
 
@@ -2855,7 +2951,8 @@ class PaperBot:
                     "POST", "/fapi/v1/algoOrder",
                     {"algoType": "CONDITIONAL", "symbol": entry["symbol"], "side": self.close_side(entry["side"]), "type": kind,
                      "triggerPrice": entry[price_key], "workingType": entry[trigger_key],
-                     "closePosition": "true", "clientAlgoId": algo_client_id},
+                     "closePosition": "true", "clientAlgoId": algo_client_id,
+                     **({"positionSide": entry["side"]} if entry.get("hedge_group") else {})},
                     entry["side"],
                 )
             if not algo.get("algoId"):
@@ -5093,12 +5190,100 @@ class PaperBot:
             return f"老币距CoinGecko历史低点过近 {distance:.1f}%/{threshold:.1f}%，禁止开空"
         return ""
 
+    def open_pre_start_dual(self, signal: Signal, symbol_info: dict[str, Any]) -> int:
+        with self.limit_entry_lock:
+            with self.lock:
+                if (not self.config["pre_start_dual_orders_enabled"] or self.config["pre_start_long_reverse_orders_enabled"]
+                        or not self.config["pre_start_long_enabled"] or not self.config["pre_start_volume_auto_trade_enabled"]):
+                    raise RuntimeError("预启动双向配置已变更，未提交订单")
+                return self.submit_pre_start_dual(signal, symbol_info)
+
+    def submit_pre_start_dual(self, signal: Signal, symbol_info: dict[str, Any]) -> int:
+        if self.position_mode(force=True) != "hedge":
+            raise RuntimeError("预启动双向订单要求币安账户为双向持仓模式")
+        balance = self.get_available_balance()
+        sizing = self.position_plan(signal, balance)
+        margin = fnum(sizing["margin_usdt"])
+        if margin <= 0 or balance < 2 * self.config["pre_start_margin_per_trade_usdt"]:
+            raise RuntimeError("余额不足，无法支付双向订单两边的保证金")
+        leverage = float(self.ensure_exchange_settings(signal.symbol, sizing["target_leverage"],
+                                                       target_margin_type=sizing["margin_type"]))
+        notional = margin * leverage * float(self.exchange_config().get("quantity_safety_factor", 0.98))
+        reserved = sum(fnum(row.get("notional_usdt")) for row in self.unrepresented_limit_entries())
+        if self.exposure_pct(extra_notional=2 * notional + reserved) > float(self.config["max_exposure_pct"]):
+            raise RuntimeError("双向订单总敞口超过上限")
+        price = fnum(self.latest_contract_price(signal.symbol))
+        if price <= 0:
+            raise RuntimeError("合约最新价无效，未提交双向订单")
+        mode = self.exchange_mode()
+        stop_roi, take_roi = self.config["pre_start_stop_loss_roi_pct"], self.config["pre_start_take_profit_roi_pct"]
+        stop_trigger, take_trigger = self.config["stop_loss_trigger_price_type"], self.config["take_profit_trigger_price_type"]
+        group = uuid4().hex
+        legs = [replace(signal, side=side, price=price, decision_steps=[
+            *signal.decision_steps, f"预启动双向订单：提交{self.side_cn(side)}单",
+        ]) for side in ("LONG", "SHORT")]
+        limit_entries = []
+        market = {"leverage": leverage, "exchange_mode": mode, "stop_roi": stop_roi, "take_roi": take_roi,
+                  "stop_trigger": stop_trigger, "take_trigger": take_trigger, "prices": {},
+                  "review_id": f"{self.signal_review_id(int(self.state.get('scan_count', 0)), signal.symbol, signal.signal_mode)}-dual"}
+        if self.config["pre_start_entry_type"] == "LIMIT":
+            limit_entries = [
+                self.prepare_limit_entry(leg, symbol_info, sizing, notional, leverage, sizing["margin_type"], mode,
+                                         leg.side, self.config["pre_start_limit_offset_pct"], stop_roi, take_roi,
+                                         stop_trigger, take_trigger, price, hedge_group=group)
+                for leg in legs
+            ]
+        else:
+            qty = self.round_quantity(symbol_info, notional / price)
+            for leg, direction in zip(legs, (1, -1)):
+                stop = self.round_price(symbol_info, price * (1 - direction * stop_roi / leverage / 100))
+                take = self.round_price(symbol_info, price * (1 + direction * take_roi / leverage / 100))
+                lower, upper = (stop, take) if direction == 1 else (take, stop)
+                if not 0 < fnum(lower) < price < fnum(upper) or fnum(qty) <= 0:
+                    raise RuntimeError("双向市价单数量或止盈止损价格无效，未提交开仓")
+                market["prices"][leg.side] = (stop, take, qty)
+        opened = 0
+        outcomes = []
+        incomplete = False
+        for index, leg in enumerate(legs):
+            try:
+                record = (self.send_limit_entry(limit_entries[index]) if limit_entries
+                          else self.exchange_open_position_with_sizing(leg, symbol_info, sizing, prepared_hedge=market))
+                if record.get("pending_limit_entry"):
+                    outcomes.append(f"{self.side_cn(leg.side)}单：{record['decision_summary']}")
+                    if record["reject_reason"] == "挂单状态待确认":
+                        incomplete = True
+                        if index == 0:
+                            break
+                else:
+                    opened += 1
+                    outcomes.append(f"{self.side_cn(leg.side)}单已开仓")
+                    self.mark_signal_review_opened(leg, record)
+                    self.publish_square_open_position_async(leg, record)
+            except Exception as exc:
+                outcomes.append(f"{self.side_cn(leg.side)}单未确认：{exc}")
+                incomplete = True
+                break
+        if len(outcomes) < 2:
+            outcomes.append("空单未提交")
+        summary = ("双向订单未完整确认：" if incomplete else "双向订单：") + "；".join(outcomes)
+        if incomplete and limit_entries:
+            for entry in limit_entries:
+                stored = self.state["old_rebound_limit_entries"].get(entry["client_id"])
+                if stored:
+                    stored["pair_warning"] = summary
+            self.persist()
+        self.update_signal_decision(signal, "双向订单未完整确认" if incomplete else ("已挂单" if limit_entries else ""), summary)
+        signal.decision_summary = summary
+        self.event("warn" if incomplete else "trade", f"{signal.symbol} {summary}")
+        return opened
+
     def open_from_signals(self, signals: list[Signal]) -> int:
         """开仓前再次核对禁开/冷却/方向/交易对，并限制仓位数与每轮新单数。"""
         pending_symbols = {entry["symbol"] for entry in self.tracked_limit_entries()}
         positions = self.state.get("positions", [])
         open_symbols = {pos.get("symbol") for pos in positions}
-        open_count = len(positions) + len(pending_symbols - open_symbols)
+        open_count = len(positions) + len(self.unrepresented_limit_entries())
         max_open = int(self.config.get("max_open_positions", 8))
         capacity = max(0, max_open - open_count)
         if capacity <= 0:
@@ -5181,6 +5366,22 @@ class PaperBot:
                     self.update_signal_decision(signal, reason)
                     self.event("risk", f"{signal.symbol} {reason}")
                     continue
+            if signal.signal_mode == "pre_start_long" and self.config["pre_start_dual_orders_enabled"]:
+                slots = min(capacity, int(self.config.get("max_new_positions_per_scan", 2))) - submitted
+                reason = self.stop_loss_cooldown_reason(signal.symbol, "SHORT")
+                if not reason and slots < 2:
+                    reason = "双向订单需要两个可用开仓名额"
+                if reason:
+                    self.update_signal_decision(signal, reason)
+                    continue
+                try:
+                    opened += self.open_pre_start_dual(signal, symbol_info)
+                except Exception as exc:
+                    self.update_signal_decision(signal, f"预启动双向订单未提交：{exc}")
+                    continue
+                submitted += 2
+                open_symbols.add(signal.symbol)
+                continue
             try:
                 record = self.exchange_open_position(signal, symbol_info)
             except Exception as exc:
