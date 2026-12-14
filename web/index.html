@@ -163,7 +163,7 @@
           <button id="settingsTabConfirmation" class="settings-tab" type="button" role="tab" aria-controls="settingsConfirmation" aria-selected="false" tabindex="-1" data-settings-tab>确认过滤</button>
           <button id="settingsTabRisk" class="settings-tab" type="button" role="tab" aria-controls="settingsRisk" aria-selected="false" tabindex="-1" data-settings-tab>风险控制</button>
         </div>
-        <form id="settingsForm" class="settings-grid">
+        <form id="settingsForm" class="settings-grid" novalidate>
           <fieldset id="settingsExecution" class="settings-group settings-group--full" role="tabpanel" aria-labelledby="settingsTabExecution" tabindex="0">
             <legend>交易执行</legend>
             <h3 class="settings-subsection">强波动与全局执行</h3>
@@ -534,6 +534,17 @@
             </label>
             <h3 class="settings-subsection">做多仓位与退出</h3>
             <label>
+              股票做多开仓方式
+              <select name="tradfi_long_entry_type">
+                <option value="MARKET">市价单</option>
+                <option value="LIMIT">限价挂单</option>
+              </select>
+            </label>
+            <label title="仅选限价时生效，以合约最新成交价向下偏移。">
+              股票做多限价偏移 (%)
+              <input name="tradfi_long_limit_offset_pct" type="number" min="0" step="any" />
+            </label>
+            <label>
               股票做多保证金 (U)
               <input name="tradfi_long_margin_per_trade_usdt" type="number" min="0.01" step="0.01" />
             </label>
@@ -557,6 +568,17 @@
               <input name="tradfi_long_stop_loss_roi_pct" type="number" min="0.01" step="any" />
             </label>
             <h3 class="settings-subsection">做空仓位与退出</h3>
+            <label>
+              股票做空开仓方式
+              <select name="tradfi_short_entry_type">
+                <option value="MARKET">市价单</option>
+                <option value="LIMIT">限价挂单</option>
+              </select>
+            </label>
+            <label title="仅选限价时生效，以合约最新成交价向上偏移。">
+              股票做空限价偏移 (%)
+              <input name="tradfi_short_limit_offset_pct" type="number" min="0" step="any" />
+            </label>
             <label>
               股票做空保证金 (U)
               <input name="tradfi_short_margin_per_trade_usdt" type="number" min="0.01" step="0.01" />
@@ -591,7 +613,7 @@
             </label>
             <label>
               强波动做多24h涨幅下限 (%)
-              <input name="strong_long_24h_min_change_pct" type="number" min="0" max="300" step="0.1" />
+              <input name="strong_long_24h_min_change_pct" type="number" min="0" max="300" step="any" />
             </label>
             <label class="settings-check">
               <input name="strong_long_enabled" type="checkbox" />

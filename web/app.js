@@ -1250,6 +1250,16 @@ els.form.addEventListener("change", (event) => {
 
 els.form.addEventListener("submit", async (event) => {
   event.preventDefault();
+  const invalid = els.form.querySelector("input:invalid, select:invalid, textarea:invalid");
+  if (invalid) {
+    const panel = invalid.closest('[role="tabpanel"]');
+    if (panel?.hidden) {
+      selectSettingsTab(document.getElementById(panel.getAttribute("aria-labelledby")));
+    }
+    invalid.focus();
+    invalid.reportValidity();
+    return;
+  }
   await runAction(els.form.querySelector("button[type='submit']"), "正在保存参数...", "参数已保存", async () => {
     const data = Object.fromEntries(new FormData(els.form).entries());
     const previousLiveTradingEnabled = Boolean(currentState?.config?.live_trading_enabled);

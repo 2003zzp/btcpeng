@@ -75,7 +75,7 @@ class FrontendSettingsTest(unittest.TestCase):
     def test_settings_keep_unique_controls_across_hidden_panels(self):
         parser = InputNameParser()
         parser.feed(Path("web/index.html").read_text(encoding="utf-8"))
-        self.assertEqual(len(parser.named_controls), 107)
+        self.assertEqual(len(parser.named_controls), 111)
         self.assertEqual(len(parser.named_controls), len(set(parser.named_controls)))
         self.assertNotIn("old_rebound_short_min_history_days", parser.named_controls)
         self.assertNotIn("trade_direction_mode", parser.named_controls)
@@ -197,6 +197,10 @@ class FrontendSettingsTest(unittest.TestCase):
         for side in ("long", "short"):
             self.assertIn(f"tradfi_{side}_enabled", parser.input_names)
             self.assertIn(f"tradfi_{side}_margin_type", parser.select_names)
+            self.assertIn(f"tradfi_{side}_entry_type", parser.select_names)
+            offset = parser.input_attrs[f"tradfi_{side}_limit_offset_pct"]
+            self.assertEqual((offset.get("type"), offset.get("step")), ("number", "any"))
+            self.assertNotIn("max", offset)
             for suffix in ("margin_per_trade_usdt", "leverage", "take_profit_roi_pct", "stop_loss_roi_pct"):
                 self.assertIn(f"tradfi_{side}_{suffix}", parser.input_names)
         for old in ("tradfi_margin_per_trade_usdt", "tradfi_leverage",
@@ -279,7 +283,8 @@ class FrontendSettingsTest(unittest.TestCase):
 
         parser.feed(html)
 
-        self.assertIn("strong_long_24h_min_change_pct", parser.input_names)
+        attrs = parser.input_attrs["strong_long_24h_min_change_pct"]
+        self.assertEqual((attrs["min"], attrs["step"]), ("0", "any"))
 
     def test_settings_form_exposes_strong_short_toggle(self):
         html = Path("web/index.html").read_text(encoding="utf-8")

@@ -822,6 +822,13 @@ class MarketScanTest(unittest.TestCase):
         config_path.write_text('{"market_base_url": "https://fapi.binance.com"}', encoding="utf-8")
         return server.PaperBot(config_path, state_path)
 
+    def test_strong_long_floor_preserves_zero_across_repeated_saves(self):
+        bot = self.make_bot()
+        key = "strong_long_24h_min_change_pct"
+        bot.update_settings({key: "0"})
+        bot.update_settings({key: str(bot.load_config()[key])})
+        self.assertEqual(bot.load_config()[key], 0)
+
     def test_fetch_tickers_only_returns_coin_contracts_and_keeps_existing_position_quotes(self):
         bot = self.make_bot()
         bot.state["positions"] = [{"symbol": "AAPLUSDT"}]

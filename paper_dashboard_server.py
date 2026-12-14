@@ -172,11 +172,15 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "tradfi_long_margin_per_trade_usdt": None,
     "tradfi_long_leverage": None,
     "tradfi_long_margin_type": None,
+    "tradfi_long_entry_type": "MARKET",
+    "tradfi_long_limit_offset_pct": 5.0,
     "tradfi_long_take_profit_roi_pct": None,
     "tradfi_long_stop_loss_roi_pct": None,
     "tradfi_short_margin_per_trade_usdt": None,
     "tradfi_short_leverage": None,
     "tradfi_short_margin_type": None,
+    "tradfi_short_entry_type": "MARKET",
+    "tradfi_short_limit_offset_pct": 5.0,
     "tradfi_short_take_profit_roi_pct": None,
     "tradfi_short_stop_loss_roi_pct": None,
     "max_kline_enriched_candidates": 8,
@@ -625,6 +629,14 @@ class PaperBot:
             margin_key = f"tradfi_{side}_margin_type"
             margin_type = str(config[margin_key]).upper()
             config[margin_key] = margin_type if margin_type in {"ISOLATED", "CROSSED"} else config["tradfi_margin_type"]
+            entry_key = f"tradfi_{side}_entry_type"
+            entry_type = str(config[entry_key]).strip().upper()
+            config[entry_key] = entry_type if entry_type in {"MARKET", "LIMIT"} else DEFAULT_CONFIG[entry_key]
+            offset_key = f"tradfi_{side}_limit_offset_pct"
+            offset = fnum(config[offset_key], -1)
+            config[offset_key] = (
+                offset if offset >= 0 and (side == "short" or offset < 100) else DEFAULT_CONFIG[offset_key]
+            )
         for key in ("take_profit_trigger_price_type", "stop_loss_trigger_price_type"):
             value = str(config.get(key, "MARK_PRICE")).upper()
             config[key] = value if value in {"MARK_PRICE", "CONTRACT_PRICE"} else "MARK_PRICE"
@@ -1283,11 +1295,15 @@ class PaperBot:
             "tradfi_long_margin_per_trade_usdt": float,
             "tradfi_long_leverage": int,
             "tradfi_long_margin_type": str,
+            "tradfi_long_entry_type": str,
+            "tradfi_long_limit_offset_pct": float,
             "tradfi_long_take_profit_roi_pct": float,
             "tradfi_long_stop_loss_roi_pct": float,
             "tradfi_short_margin_per_trade_usdt": float,
             "tradfi_short_leverage": int,
             "tradfi_short_margin_type": str,
+            "tradfi_short_entry_type": str,
+            "tradfi_short_limit_offset_pct": float,
             "tradfi_short_take_profit_roi_pct": float,
             "tradfi_short_stop_loss_roi_pct": float,
             "kline_15m_limit": int,
@@ -1378,6 +1394,17 @@ class PaperBot:
             if "top_account_long_limit_offset_pct" in patch:
                 if not 0 <= fnum(patch["top_account_long_limit_offset_pct"], -1) < 100:
                     raise ValueError("妖币限价回调须为非负且小于 100%，否则无法计算有效买入价")
+            for side, label in (("long", "做多"), ("short", "做空")):
+                entry_key = f"tradfi_{side}_entry_type"
+                offset_key = f"tradfi_{side}_limit_offset_pct"
+                if entry_key in patch and str(patch[entry_key]).strip().upper() not in {"MARKET", "LIMIT"}:
+                    raise ValueError(f"股票{label}开仓方式无效")
+                if offset_key in patch:
+                    offset = fnum(patch[offset_key], -1)
+                    if offset < 0:
+                        raise ValueError(f"股票{label}限价偏移须为非负的有效数字")
+                    if side == "long" and offset >= 100:
+                        raise ValueError("股票做多限价偏移须小于 100%，否则无法计算有效买入价")
             pre_start_toggles = ("pre_start_dual_orders_enabled", "pre_start_long_reverse_orders_enabled")
             enabled_values = {"1", "true", "yes", "on"}
             if all(str(patch.get(key, self.config[key])).strip().lower() in enabled_values for key in pre_start_toggles):
@@ -1390,7 +1417,7 @@ class PaperBot:
                     value = raw_value in enabled_values
                 else:
                     value = caster(patch[key])
-                if key in {"old_rebound_short_entry_type", "pre_start_entry_type", "top_account_long_entry_type"}:
+                if key.endswith("_entry_type"):
                     value = value.strip().upper()
                 if key in {"top_account_long_leverage", "top_account_long_ratio_limit"}:
                     value = int(value)
@@ -1428,7 +1455,6 @@ class PaperBot:
                     "take_profit_roi_pct",
                     "stop_loss_roi_pct",
                     "signal_score_threshold",
-                    "strong_long_24h_min_change_pct",
                     "market_confirm_min_score",
                     "short_market_confirm_min_score",
                     "pre_start_market_confirm_min_score",
@@ -1474,7 +1500,7 @@ class PaperBot:
                     value = fnum(value, float(DEFAULT_CONFIG[key]))
                 if key == "old_rebound_short_oi_1h_min_pct":
                     value = float(value)
-                if key == "old_rebound_short_min_low_distance_pct":
+                if key in {"old_rebound_short_min_low_distance_pct", "strong_long_24h_min_change_pct"}:
                     value = max(0.0, float(value))
                 if key == "old_rebound_short_min_historical_low_distance_pct":
                     if not math.isfinite(value) or not 0 <= value <= 100:
@@ -2465,6 +2491,10 @@ class PaperBot:
             if signal.signal_mode == "pre_start_long":
                 if self.config["pre_start_entry_type"] == "LIMIT":
                     limit_offset = self.config["pre_start_limit_offset_pct"]
+            elif signal.signal_mode == "tradfi_us_equity" and execution_side in {"LONG", "SHORT"}:
+                prefix = f"tradfi_{execution_side.lower()}"
+                if self.config[f"{prefix}_entry_type"] == "LIMIT":
+                    limit_offset = self.config[f"{prefix}_limit_offset_pct"]
             elif (signal.signal_mode == "old_rebound_short"
                   or (signal.signal_mode == "top_account_long" and execution_side == "LONG")):
                 if self.config[f"{signal.signal_mode}_entry_type"] == "LIMIT":
@@ -2739,7 +2769,7 @@ class PaperBot:
         lower, upper = (stop_price, take_price) if side == "LONG" else (take_price, stop_price)
         if not 0 < fnum(lower) < base < fnum(upper) or fnum(qty) <= 0:
             raise RuntimeError("限价单数量或止盈止损价格无效，未提交开仓")
-        prefix = {"top_account_long": "tal", "pre_start_long": "psl"}.get(signal.signal_mode, "orl")
+        prefix = {"top_account_long": "tal", "pre_start_long": "psl", "tradfi_us_equity": "tfl"}.get(signal.signal_mode, "orl")
         client_id = f"{prefix}-{uuid4().hex[:24]}"
         review_id = self.signal_review_id(int(self.state.get("scan_count", 0)), signal.symbol, signal.signal_mode)
         return {

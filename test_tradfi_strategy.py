@@ -337,6 +337,63 @@ class TradfiStrategyTest(unittest.TestCase):
         for key in ("tradfi_max_spread_pct", "tradfi_min_depth_multiple"):
             self.assertNotIn(key, reloaded.config.keys())
 
+    def test_tradfi_entry_settings_are_independent_and_persist(self):
+        bot = self.make_bot()
+        for side in ("long", "short"):
+            self.assertEqual(bot.config.get(f"tradfi_{side}_entry_type"), "MARKET")
+            self.assertEqual(bot.config.get(f"tradfi_{side}_limit_offset_pct"), 5)
+        bot.update_settings({"tradfi_long_entry_type": " limit ", "tradfi_long_limit_offset_pct": "2.125"})
+        config = bot.load_config()
+        self.assertEqual((config["tradfi_long_entry_type"], config["tradfi_long_limit_offset_pct"]), ("LIMIT", 2.125))
+        self.assertEqual((config["tradfi_short_entry_type"], config["tradfi_short_limit_offset_pct"]), ("MARKET", 5))
+        for key, value in (
+            ("tradfi_long_entry_type", "STOP"), ("tradfi_long_limit_offset_pct", "100"),
+            ("tradfi_short_limit_offset_pct", "-1"), ("tradfi_short_limit_offset_pct", "nan"),
+        ):
+            with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, "股票"):
+                bot.update_settings({key: value})
+
+    def test_tradfi_limit_entries_protect_from_the_limit_not_fill_price(self):
+        for side, limit, opening_side, closing_side, fill, position_qty, stop, take in (
+            ("LONG", "95", "BUY", "SELL", "94", "1", "93.1", "97.37"),
+            ("SHORT", "107.25", "SELL", "BUY", "108", "-1", "108.85", "104.03"),
+        ):
+            with self.subTest(side=side):
+                bot = self.make_bot()
+                bot.update_settings({"tradfi_long_take_profit_roi_pct": 10, "tradfi_long_stop_loss_roi_pct": 8,
+                                     "tradfi_short_take_profit_roi_pct": 12, "tradfi_short_stop_loss_roi_pct": 6,
+                                     f"tradfi_{side.lower()}_entry_type": "LIMIT",
+                                     "tradfi_short_limit_offset_pct": 7.25})
+                bot.get_available_balance = lambda: 100
+                bot.ensure_exchange_settings = lambda *args, **kwargs: 4
+                bot.latest_contract_price = lambda _: 100
+                bot.exposure_pct = lambda extra_notional=0: 0
+                signal = self.stock_signal(side)
+                signal.price = 99
+                rules = {"filters": [{"filterType": "LOT_SIZE", "stepSize": "0.001"},
+                                     {"filterType": "PRICE_FILTER", "tickSize": "0.01"}]}
+                with patch.object(bot, "signed_exchange_request_position_aware", return_value={"orderId": 1, "status": "NEW"}) as submit:
+                    record = bot.exchange_open_position_with_sizing(signal, rules, {"margin_usdt": 3, "target_leverage": 8})
+                    submit.assert_called_once()
+                    params, actual_side = submit.call_args.args[2:]
+                    self.assertEqual((params["type"], params["side"], params["price"], params["timeInForce"], actual_side),
+                                     ("LIMIT", opening_side, limit, "GTC", side))
+                self.assertTrue(record.get("pending_limit_entry"))
+                self.assertFalse(bot.state["open_order_history"])
+                with (
+                    patch.object(bot, "signed_exchange_request", side_effect=[
+                        {"orderId": 1, "status": "FILLED", "executedQty": "1", "avgPrice": fill},
+                        [{"symbol": signal.symbol, "positionAmt": position_qty}],
+                    ]),
+                    patch.object(bot, "signed_exchange_request_position_aware", side_effect=[{"algoId": 2}, {"algoId": 3}]) as protect,
+                    patch.object(bot, "mark_signal_review_opened"),
+                    patch.object(bot, "publish_square_open_position_async"),
+                ):
+                    bot.reconcile_limit_entries()
+                self.assertEqual([(args[2]["side"], args[2]["triggerPrice"], args[3]) for args, _ in protect.call_args_list],
+                                 [(closing_side, stop, side), (closing_side, take, side)])
+                self.assertEqual(bot.state["open_order_history"][0]["entry_price"], float(fill))
+
     def test_tradfi_protection_orders_use_position_roi_not_structural_prices(self):
         for side, expected_stop, expected_take, expected_stop_roi, expected_take_roi in (
             ("LONG", 98, 102.5, 8, 10), ("SHORT", 101.5, 97, 6, 12)
@@ -370,6 +427,7 @@ class TradfiStrategyTest(unittest.TestCase):
                 info = {"filters": [{"filterType": "LOT_SIZE", "stepSize": "0.001"},
                                     {"filterType": "PRICE_FILTER", "tickSize": "0.01"}]}
                 record = bot.exchange_open_position_with_sizing(signal, info, {"margin_usdt": 3, "target_leverage": 8})
+                self.assertEqual(calls[0][1]["type"], "MARKET")
                 self.assertAlmostEqual(float(calls[1][1]["triggerPrice"]), expected_stop, delta=0.011)
                 self.assertAlmostEqual(float(calls[2][1]["triggerPrice"]), expected_take, delta=0.011)
                 self.assertEqual(record["stop_loss_roi_pct"], expected_stop_roi)
