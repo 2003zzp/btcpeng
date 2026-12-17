@@ -377,6 +377,10 @@
               预启动资金费率上限 (%)
               <input name="pre_start_funding_abs_max_pct" type="number" min="0" max="1" step="0.001" />
             </label>
+            <label title="币安最新 5m 大户账户多空比中的空仓账户占比。超过上限不下单。">
+              预启动 5m 大户空仓账户占比上限 (%)
+              <input name="pre_start_top_short_account_max_pct" type="number" step="any" />
+            </label>
             <label>
               预启动确认分阈值
               <input name="pre_start_market_confirm_min_score" type="number" min="0" max="10" step="0.1" />

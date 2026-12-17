@@ -75,7 +75,7 @@ class FrontendSettingsTest(unittest.TestCase):
     def test_settings_keep_unique_controls_across_hidden_panels(self):
         parser = InputNameParser()
         parser.feed(Path("web/index.html").read_text(encoding="utf-8"))
-        self.assertEqual(len(parser.named_controls), 111)
+        self.assertEqual(len(parser.named_controls), 112)
         self.assertEqual(len(parser.named_controls), len(set(parser.named_controls)))
         self.assertNotIn("old_rebound_short_min_history_days", parser.named_controls)
         self.assertNotIn("trade_direction_mode", parser.named_controls)
@@ -249,7 +249,7 @@ class FrontendSettingsTest(unittest.TestCase):
             "pre_start_long_enabled", "pre_start_volume_auto_trade_enabled",
             "pre_start_volume_15m_min_usdt",
             "pre_start_volume_relative_min", "pre_start_volume_growth_min",
-            "pre_start_volume_taker_min",
+            "pre_start_volume_taker_min", "pre_start_top_short_account_max_pct",
         }.issubset(parser.input_names))
 
     def test_directional_pools_share_candidate_controls(self):

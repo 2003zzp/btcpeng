@@ -2,7 +2,7 @@ from dataclasses import replace
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import paper_dashboard_server as server
 from test_equity_take_profit import ReverseOrdersTest
@@ -35,6 +35,10 @@ class PreStartDualOrdersTest(unittest.TestCase):
         self.bot.update_settings({"pre_start_long_enabled": True, "pre_start_volume_auto_trade_enabled": True,
                                   "pre_start_margin_per_trade_usdt": 10, "pre_start_stop_loss_roi_pct": 25,
                                   "pre_start_take_profit_roi_pct": 50, "pre_start_leverage": 5})
+        self.rows = [{"shortAccount": "0.5500", "timestamp": int(server.utc_now().timestamp() * 1000)}]
+        fetch = patch.object(server, "http_get_json_once", return_value=self.rows)
+        self.fetch = fetch.start()
+        self.addCleanup(fetch.stop)
 
     def exchange(self, method, path, params):
         self.calls.append((method, path, params))
@@ -74,6 +78,10 @@ class PreStartDualOrdersTest(unittest.TestCase):
     def test_market_pair_submits_two_hedge_entries_and_protects_both(self):
         self.enable("MARKET")
         self.assertEqual(self.bot.open_from_signals([self.signal]), 2)
+        self.fetch.assert_called_once_with(
+            self.bot.config["market_base_url"], "/futures/data/topLongShortAccountRatio",
+            {"symbol": self.signal.symbol, "period": "5m", "limit": 1}, timeout=2.5,
+        )
         self.assertEqual([(p["type"], p["side"], p["positionSide"]) for p in self.entries()],
                          [("MARKET", "BUY", "LONG"), ("MARKET", "SELL", "SHORT")])
         self.assertEqual(len({p["newClientOrderId"] for p in self.entries()}), 2)
@@ -81,6 +89,46 @@ class PreStartDualOrdersTest(unittest.TestCase):
         self.assertEqual([(p["side"], p["positionSide"]) for p in protect],
                          [("SELL", "LONG"), ("SELL", "LONG"), ("BUY", "SHORT"), ("BUY", "SHORT")])
         self.assertEqual([row["margin_usdt"] for row in self.bot.state["open_order_history"]], [10, 10])
+
+    def test_top_short_account_limit_can_be_saved_and_adjusted(self):
+        key = "pre_start_top_short_account_max_pct"
+        self.assertEqual(self.bot.config[key], 55)
+        self.rows[0]["shortAccount"] = "0.5501"
+        self.assertEqual(self.bot.open_from_signals([self.signal]), 0)
+        self.assertIn("55.01%", self.signal.reject_reason)
+        self.assertIn("55%", self.signal.reject_reason)
+        self.assertFalse(self.entries())
+        self.bot.update_settings({key: "60.25"})
+        self.assertEqual(self.bot.load_config()[key], 60.25)
+        self.signal.reject_reason = ""
+        self.assertEqual(self.bot.open_from_signals([self.signal]), 1)
+        self.bot.update_settings({key: 0})
+        self.assertEqual(self.bot.load_config()[key], 0)
+
+    def test_unavailable_or_stale_top_short_account_data_prevents_entry(self):
+        now = self.rows[0]["timestamp"]
+        for rows, error, hint in (
+            ([], TimeoutError(), "请求超时"),
+            ([], None, "条数"),
+            ([{"timestamp": now, "longShortRatio": "0.5"}], None, "shortAccount"),
+            ([{"timestamp": now, "shortAccount": "NaN"}], None, "shortAccount"),
+            ([{"timestamp": now - 300_000, "shortAccount": "0.40"}], None, "已过期"),
+        ):
+            with self.subTest(hint=hint):
+                self.fetch.return_value = rows
+                self.fetch.side_effect = error
+                self.signal.reject_reason = ""
+                self.assertEqual(self.bot.open_from_signals([self.signal]), 0)
+                self.assertIn(hint, self.signal.reject_reason)
+                self.assertFalse(self.entries())
+
+    def test_top_short_account_query_is_not_used_for_other_strategies_or_observation(self):
+        self.bot.update_settings({"pre_start_volume_auto_trade_enabled": False, "strong_long_enabled": True})
+        self.assertEqual(self.bot.open_from_signals([self.signal]), 0)
+        self.assertIn("观察", self.signal.reject_reason)
+        other = replace(self.signal, signal_mode="strong_momentum", reject_reason="")
+        self.assertEqual(self.bot.open_from_signals([other]), 1)
+        self.fetch.assert_not_called()
 
     def test_second_market_error_keeps_first_protected_without_retry(self):
         self.enable("MARKET")

@@ -2680,7 +2680,9 @@ class PreStartVolumeStrategyTest(unittest.TestCase):
         recorded_sides = []
         bot.mark_signal_review_opened = lambda _, record: recorded_sides.append(record["side"])
         bot.publish_square_open_position_async = lambda *_: None
-        self.assertEqual(bot.open_from_signals([signal]), 1)
+        rows = [{"shortAccount": "0.50", "timestamp": int(server.utc_now().timestamp() * 1000)}]
+        with patch("paper_dashboard_server.http_get_json_once", return_value=rows):
+            self.assertEqual(bot.open_from_signals([signal]), 1)
         self.assertEqual(recorded_sides, ["SHORT"])
 
     def test_sustained_volume_settings_are_saved_and_signed_24h_floor_is_allowed(self):

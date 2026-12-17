@@ -28,7 +28,7 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal, ROUND_CEILING, ROUND_DOWN
+from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_DOWN
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -127,6 +127,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "pre_start_taker_ratio_min": 1.05,
     "pre_start_oi_1h_min_pct": 0.0,
     "pre_start_funding_abs_max_pct": 0.06,
+    "pre_start_top_short_account_max_pct": 55.0,
     "pre_start_long_short_max": 2.5,
     "pre_start_market_confirm_min_score": 6.5,
     "pre_start_margin_per_trade_usdt": 3.0,
@@ -658,6 +659,8 @@ class PaperBot:
         legacy_offset = config.pop("pre_start_reverse_limit_offset_pct", DEFAULT_CONFIG["pre_start_limit_offset_pct"])
         offset = fnum(saved_config.get("pre_start_limit_offset_pct", legacy_offset), -1)
         config["pre_start_limit_offset_pct"] = offset if offset >= 0 else DEFAULT_CONFIG["pre_start_limit_offset_pct"]
+        key = "pre_start_top_short_account_max_pct"
+        config[key] = fnum(config[key], DEFAULT_CONFIG[key])
         entry_type = str(config["top_account_long_entry_type"]).strip().upper()
         config["top_account_long_entry_type"] = entry_type if entry_type in {"MARKET", "LIMIT"} else "MARKET"
         offset = fnum(config["top_account_long_limit_offset_pct"], -1)
@@ -1252,6 +1255,7 @@ class PaperBot:
             "pre_start_taker_ratio_min": float,
             "pre_start_oi_1h_min_pct": float,
             "pre_start_funding_abs_max_pct": float,
+            "pre_start_top_short_account_max_pct": float,
             "pre_start_long_short_max": float,
             "pre_start_market_confirm_min_score": float,
             "pre_start_margin_per_trade_usdt": float,
@@ -1388,6 +1392,9 @@ class PaperBot:
             if "pre_start_limit_offset_pct" in patch:
                 if fnum(patch["pre_start_limit_offset_pct"], -1) < 0:
                     raise ValueError("预启动限价偏移须为非负的有效数字")
+            if "pre_start_top_short_account_max_pct" in patch:
+                if not math.isfinite(fnum(patch["pre_start_top_short_account_max_pct"], math.nan)):
+                    raise ValueError("预启动大户空仓账户占比上限须为有效数字")
             if "top_account_long_entry_type" in patch:
                 if str(patch["top_account_long_entry_type"]).strip().upper() not in {"MARKET", "LIMIT"}:
                     raise ValueError("妖币多空比策略开仓方式无效")
@@ -4130,32 +4137,70 @@ class PaperBot:
             pass
         return metrics
 
-    def top_account_ratio_check(self, symbol: str, threshold: float) -> tuple[bool, str, float]:
+    def fetch_top_account_ratio_rows(self, symbol: str, limit: int) -> tuple[list[Any], str]:
         label = "5m 大户账户多空比"
-        limit = self.config["top_account_long_ratio_limit"]
         try:
             rows = http_get_json_once(self.config["market_base_url"], "/futures/data/topLongShortAccountRatio",
                                       {"symbol": symbol, "period": "5m", "limit": limit}, timeout=2.5)
         except urllib.error.HTTPError as exc:
             hint = "（请求过于频繁）" if exc.code == 429 else ""
-            return False, f"{label}拉取失败：币安返回 HTTP {exc.code}{hint}", 0.0
+            return [], f"{label}拉取失败：币安返回 HTTP {exc.code}{hint}"
         except (TimeoutError, urllib.error.URLError) as exc:
             cause = exc.reason if isinstance(exc, urllib.error.URLError) else exc
             reason = "请求超时" if isinstance(cause, TimeoutError) else "网络连接异常"
-            return False, f"{label}拉取失败：{reason}", 0.0
+            return [], f"{label}拉取失败：{reason}"
         except (json.JSONDecodeError, UnicodeError):
-            return False, f"{label}数据不可用：接口返回的不是有效 JSON", 0.0
+            return [], f"{label}数据不可用：接口返回的不是有效 JSON"
         except (RuntimeError, OSError, http.client.HTTPException, ValueError, TypeError, KeyError) as exc:
-            return False, f"{label}拉取失败：{type(exc).__name__}", 0.0
+            return [], f"{label}拉取失败：{type(exc).__name__}"
 
         if not isinstance(rows, list):
             code = rows.get("code") if isinstance(rows, dict) else None
             if isinstance(code, int) and code < 0:
-                return False, f"{label}拉取失败：币安接口错误码 {code}", 0.0
-            return False, f"{label}数据不可用：返回格式错误，预期为列表", 0.0
+                return [], f"{label}拉取失败：币安接口错误码 {code}"
+            return [], f"{label}数据不可用：返回格式错误，预期为列表"
         if len(rows) != limit:
             actual_count = f"只返回 {len(rows)} 条" if len(rows) < limit else f"返回 {len(rows)} 条"
-            return False, f"{label}数据条数不符：{actual_count}，需要 {limit} 条", 0.0
+            return [], f"{label}数据条数不符：{actual_count}，需要 {limit} 条"
+        return rows, ""
+
+    def pre_start_top_short_account_check(self, symbol: str) -> tuple[bool, str]:
+        label = "预启动 5m 大户空仓账户占比"
+        rows, error = self.fetch_top_account_ratio_rows(symbol, 1)
+        if error:
+            return False, f"预启动：{error}"
+        row = rows[0]
+        if not isinstance(row, dict):
+            return False, f"{label}数据不可用：记录格式错误"
+        try:
+            stamp = int(str(row["timestamp"]))
+            if stamp <= 0:
+                raise ValueError("nonpositive timestamp")
+        except (KeyError, ValueError):
+            return False, f"{label}数据不可用：时间戳字段无效"
+        age_ms = int(utc_now().timestamp() * 1000) - stamp
+        if age_ms < 0:
+            return False, f"{label}数据不可用：时间戳晚于服务器时间"
+        if age_ms >= 300_000:
+            return False, f"{label}数据已过期：最新一条距今已过去 {age_ms / 1000:g} 秒，须小于 300 秒"
+        try:
+            ratio = Decimal(str(row["shortAccount"]))
+        except (KeyError, InvalidOperation):
+            return False, f"{label}数据不可用：shortAccount 字段无效"
+        if not ratio.is_finite() or not 0 <= ratio <= 1:
+            return False, f"{label}数据不可用：shortAccount 字段无效"
+        threshold = Decimal(str(self.config["pre_start_top_short_account_max_pct"]))
+        pct = ratio * 100
+        if ratio > threshold.scaleb(-2):
+            return False, f"{label} {pct.normalize():f}% 超过上限 {threshold.normalize():f}%"
+        return True, f"{label} {pct.normalize():f}%，未超过上限 {threshold.normalize():f}%"
+
+    def top_account_ratio_check(self, symbol: str, threshold: float) -> tuple[bool, str, float]:
+        label = "5m 大户账户多空比"
+        limit = self.config["top_account_long_ratio_limit"]
+        rows, error = self.fetch_top_account_ratio_rows(symbol, limit)
+        if error:
+            return False, error, 0.0
 
         series = []
         for index, row in enumerate(rows, start=1):
@@ -5396,7 +5441,8 @@ class PaperBot:
                     self.update_signal_decision(signal, reason)
                     self.event("risk", f"{signal.symbol} {reason}")
                     continue
-            if signal.signal_mode == "pre_start_long" and self.config["pre_start_dual_orders_enabled"]:
+            pre_start_dual = signal.signal_mode == "pre_start_long" and self.config["pre_start_dual_orders_enabled"]
+            if pre_start_dual:
                 slots = min(capacity, int(self.config.get("max_new_positions_per_scan", 2))) - submitted
                 reason = self.stop_loss_cooldown_reason(signal.symbol, "SHORT")
                 if not reason and slots < 2:
@@ -5404,6 +5450,13 @@ class PaperBot:
                 if reason:
                     self.update_signal_decision(signal, reason)
                     continue
+            if signal.signal_mode == "pre_start_long":
+                passed, detail = self.pre_start_top_short_account_check(signal.symbol)
+                if not passed:
+                    self.update_signal_decision(signal, detail, f"开仓前复核：{detail}")
+                    continue
+                signal.decision_steps.append(f"开仓前复核：{detail}")
+            if pre_start_dual:
                 try:
                     opened += self.open_pre_start_dual(signal, symbol_info)
                 except Exception as exc:

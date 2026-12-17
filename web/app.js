@@ -137,6 +137,7 @@ function normalizeSettingsLabels() {
     pre_start_volume_taker_min: "15m主动买入下限 (x)",
     pre_start_oi_1h_min_pct: "预启动OI 1h下限 (%)",
     pre_start_funding_abs_max_pct: "预启动资金费率上限 (%)",
+    pre_start_top_short_account_max_pct: "预启动 5m 大户空仓账户占比上限 (%)",
     pre_start_market_confirm_min_score: "持续放量确认分阈值",
     tradfi_enabled: "启用股票 TradFi 候选池",
     tradfi_auto_trade_enabled: "允许股票 TradFi 自动开仓",
