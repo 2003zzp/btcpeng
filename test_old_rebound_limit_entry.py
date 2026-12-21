@@ -173,10 +173,11 @@ class OldReboundLimitEntryTest(unittest.TestCase):
             with self.subTest(value=value), self.assertRaisesRegex(ValueError, "预启动"):
                 self.bot.update_settings({"pre_start_limit_offset_pct": value})
 
-    def test_pending_symbol_does_not_reach_order_checks_again(self):
+    def test_pending_side_does_not_reach_order_checks_again(self):
         self.submit()
+        self.bot.update_settings({"strong_long_enabled": False, "old_rebound_short_enabled": True})
         ticker = {"symbol": self.signal.symbol, "lastPrice": "0.5",
-                  "priceChangePercent": "15", "quoteVolume": "50000000"}
+                  "priceChangePercent": "-15", "quoteVolume": "50000000"}
         self.assertEqual(self.bot.build_candidate_pool([ticker]), [])
         self.bot.get_exchange_symbols = Mock(return_value={self.signal.symbol: self.info})
         self.bot.get_market_exchange_symbols = Mock(return_value={})
@@ -298,7 +299,7 @@ class OldReboundLimitEntryTest(unittest.TestCase):
         self.bot.crypto_symbols = {self.signal.symbol}
         ticker = {"symbol": self.signal.symbol, "lastPrice": "1", "priceChangePercent": "15",
                   "quoteVolume": "50000000"}
-        self.assertEqual(self.bot.build_top_account_long_signals([ticker], set()), [])
+        self.assertEqual(self.bot.build_top_account_signals([ticker], set(), "top_account_long"), [])
 
         restarted = server.PaperBot(self.bot.config_path, self.bot.state_path)
         restarted.update_settings({"top_account_long_stop_loss_roi_pct": "40"})

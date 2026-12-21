@@ -30,14 +30,119 @@ class TopAccountLongTest(unittest.TestCase):
     def enable(self):
         self.bot.update_settings({"top_account_long_enabled": "true"})
 
-    def evaluate(self, market=None):
+    def evaluate(self, market=None, *, mode="top_account_long"):
         now = server.datetime.fromtimestamp(self.now / 1000, server.timezone.utc)
         with (
             patch.object(server, "http_get_json_once", side_effect=market or self.market) as request,
             patch.object(server, "utc_now", return_value=now),
         ):
-            result = self.bot.build_top_account_long_signals([self.ticker], set())
+            result = self.bot.build_top_account_signals([self.ticker], set(), mode)
         return result, request
+
+    def short_market(self, base, path, params, timeout):
+        self.assertEqual(path, "/futures/data/topLongShortAccountRatio")
+        self.assertEqual(params, {"symbol": "FIGHTUSDT", "period": "5m", "limit": 20})
+        # Neither the most recent historical sample nor the highest ratio is the baseline.
+        ratios = ["0", "1.00", *["1.50"] * 17, "1.21"]
+        return [{"timestamp": self.now - (19 - i) * 300_000, "longShortRatio": ratio}
+                for i, ratio in reversed(list(enumerate(ratios)))]
+
+    def test_short_rise_uses_lowest_positive_baseline_and_includes_threshold(self):
+        mode = "top_account_short"
+        result, request = self.evaluate(self.short_market, mode=mode)
+        self.assertEqual(result, [])
+        request.assert_not_called()
+        self.bot.update_settings({f"{mode}_enabled": True})
+        signals, request = self.evaluate(self.short_market, mode=mode)
+        self.assertEqual((signals[0].side, signals[0].signal_mode, signals[0].reject_reason), ("SHORT", mode, ""))
+        self.assertIn("21.00%", signals[0].analyzer_reason)
+        self.assertIn("前 19 条最低", signals[0].analyzer_reason)
+        request.assert_called_once()
+
+        def exact(*args, **kwargs):
+            rows = self.short_market(*args, **kwargs)
+            rows[0]["longShortRatio"] = "1.20"
+            return rows
+
+        self.assertEqual(self.evaluate(exact, mode=mode)[0][0].reject_reason, "")
+        self.bot.update_settings({f"{mode}_min_rise_pct": 20.01})
+        self.assertIn("涨幅不足", self.evaluate(exact, mode=mode)[0][0].reject_reason)
+
+    def test_long_and_short_share_one_request_for_the_same_symbol_and_history_count(self):
+        self.enable()
+        self.bot.update_settings({"top_account_short_enabled": True, "top_account_long_ratio_limit": 20})
+        now = server.datetime.fromtimestamp(self.now / 1000, server.timezone.utc)
+        request_cache = {}
+        with (
+            patch.object(server, "http_get_json_once", side_effect=self.short_market) as request,
+            patch.object(server, "utc_now", return_value=now),
+        ):
+            long, = self.bot.build_top_account_signals([self.ticker], set(), "top_account_long", request_cache)
+            short, = self.bot.build_top_account_signals([self.ticker], set(), "top_account_short", request_cache)
+        request.assert_called_once()
+        self.assertIn("降幅不足", long.reject_reason)
+        self.assertEqual(short.reject_reason, "")
+
+    def test_short_settings_save_independently_and_filter_before_request(self):
+        self.enable()
+        mode = "top_account_short"
+        settings = {"enabled": "true", "reverse_orders_enabled": "true", "ratio_limit": "20",
+                    "min_rise_pct": "19.5", "min_24h_pct": "1", "max_24h_pct": "12",
+                    "min_quote_volume_usdt": "4000000", "max_quote_volume_usdt": "5000000",
+                    "margin_per_trade_usdt": "11", "leverage": "4", "entry_type": "LIMIT",
+                    "limit_offset_pct": "6", "take_profit_roi_pct": "20", "stop_loss_roi_pct": "12"}
+        self.bot.update_settings({f"{mode}_{key}": value for key, value in settings.items()})
+        self.bot.config = self.bot.load_config()
+        self.assertEqual([self.bot.config[f"{mode}_{key}"] for key in settings],
+                         [True, True, 20, 19.5, 1, 12, 4_000_000, 5_000_000, 11, 4, "LIMIT", 6, 20, 12])
+        self.assertEqual(self.bot.config["top_account_long_ratio_limit"], 30)
+        self.assertEqual(self.bot.config["top_account_long_max_quote_volume_usdt"], 0)
+        self.assertFalse(self.bot.config["top_account_long_reverse_orders_enabled"])
+        signal = self.evaluate(self.short_market, mode=mode)[0][0]
+        self.assertEqual(self.bot.execution_side(signal.side, signal.signal_mode), "LONG")
+        self.bot.cooldown_sides_by_symbol = Mock(return_value={signal.symbol: {"LONG"}})
+        self.evaluate(self.short_market, mode=mode)[1].assert_not_called()
+        self.bot.cooldown_sides_by_symbol.return_value[signal.symbol] = {"SHORT"}
+        self.assertEqual(self.evaluate(self.short_market, mode=mode)[0][0].reject_reason, "")
+        self.ticker["quoteVolume"] = "5000000.01"
+        self.evaluate(self.short_market, mode=mode)[1].assert_not_called()
+
+    def test_short_market_and_reversed_limit_use_strategy_sizing_and_protection(self):
+        mode = "top_account_short"
+        self.bot.update_settings({f"{mode}_enabled": True, f"{mode}_margin_per_trade_usdt": 12,
+                                  f"{mode}_leverage": 4, f"{mode}_take_profit_roi_pct": 20,
+                                  f"{mode}_stop_loss_roi_pct": 12})
+        signal = self.evaluate(self.short_market, mode=mode)[0][0]
+        info = {"underlyingType": "COIN", "contractType": "PERPETUAL",
+                "filters": [{"filterType": "PRICE_FILTER", "tickSize": "0.01"},
+                            {"filterType": "LOT_SIZE", "stepSize": "0.001"}]}
+        self.bot.get_exchange_symbols = Mock(return_value={signal.symbol: info})
+        self.bot.get_market_exchange_symbols = self.bot.get_exchange_symbols
+        self.bot.get_available_balance = Mock(return_value=1000)
+        self.bot.ensure_exchange_settings = Mock(return_value=4)
+        self.bot.exposure_pct = Mock(return_value=0)
+        self.bot.publish_square_open_position_async = Mock()
+        self.bot.mark_signal_review_opened = Mock()
+        submit = Mock(side_effect=[{"orderId": 1}, {"algoId": 2}, {"algoId": 3}])
+        self.bot.signed_exchange_request_position_aware = submit
+        signal.price = 100
+        self.assertEqual(self.bot.open_from_signals([signal]), 1)
+        self.bot.ensure_exchange_settings.assert_called_once_with(signal.symbol, 4, target_margin_type="ISOLATED")
+        self.assertEqual(submit.call_args_list[0].args[2]["side"], "SELL")
+        self.assertEqual([float(call.args[2]["triggerPrice"]) for call in submit.call_args_list[1:]], [103, 95])
+        self.assertEqual(self.bot.state["open_order_history"][0]["margin_usdt"], 12)
+
+        self.bot.update_settings({f"{mode}_entry_type": "LIMIT", f"{mode}_reverse_orders_enabled": True})
+        self.bot.latest_contract_price = Mock(return_value=200)
+        self.bot.signed_exchange_request_position_aware = Mock(return_value={"orderId": 4, "status": "NEW"})
+        signal = self.evaluate(self.short_market, mode=mode)[0][0]
+        self.assertEqual(self.bot.open_from_signals([signal]), 0)
+        entry, = self.bot.tracked_limit_entries()
+        self.assertEqual((entry["side"], entry["limit_price"], entry["stop_price"], entry["take_profit"]),
+                         ("LONG", "190", "184.3", "199.5"))
+        self.assertTrue(entry["reverse_order"])
+        self.assertNotEqual(self.bot.signal_review_id(1, signal.symbol, mode),
+                            self.bot.signal_review_id(1, signal.symbol, "top_account_long"))
 
     def test_32_percent_drop_passes_on_ratio_alone(self):
         self.enable()

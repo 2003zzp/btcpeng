@@ -233,7 +233,7 @@
               老币反弹限价挂单偏移 (%)
               <input name="old_rebound_short_limit_offset_pct" type="number" min="0" step="any" />
             </label>
-            <h3 class="settings-subsection">妖币多空比策略仓位与退出</h3>
+            <h3 class="settings-subsection">妖币多空比做多 · 仓位与退出</h3>
             <label>
               妖币多空比开仓方式
               <select name="top_account_long_entry_type">
@@ -260,6 +260,34 @@
             <label title="填写正数，按仓位亏损 ROI 计算，只影响本策略以后新开的订单。">
               妖币初始止损 ROI (%)
               <input name="top_account_long_stop_loss_roi_pct" type="number" step="any" />
+            </label>
+            <h3 class="settings-subsection">妖币多空比做空 · 仓位与退出</h3>
+            <label>
+              妖币做空开仓方式
+              <select name="top_account_short_entry_type">
+                <option value="MARKET">市价单</option>
+                <option value="LIMIT">限价挂单</option>
+              </select>
+            </label>
+            <label title="仅限价挂单生效：以最新成交价为基准，做空向上、反向做多向下偏移。">
+              妖币做空限价挂单偏移 (%)
+              <input name="top_account_short_limit_offset_pct" type="number" min="0" step="any" />
+            </label>
+            <label>
+              妖币做空保证金 (U)
+              <input name="top_account_short_margin_per_trade_usdt" type="number" step="any" />
+            </label>
+            <label>
+              妖币做空杠杆 (x)
+              <input name="top_account_short_leverage" type="number" min="1" step="1" />
+            </label>
+            <label>
+              妖币做空初始止盈 ROI (%)
+              <input name="top_account_short_take_profit_roi_pct" type="number" step="any" />
+            </label>
+            <label title="填写正数，按仓位亏损 ROI 计算。">
+              妖币做空初始止损 ROI (%)
+              <input name="top_account_short_stop_loss_roi_pct" type="number" step="any" />
             </label>
             <h3 class="settings-subsection">全局保护单</h3>
             <label>
@@ -457,10 +485,10 @@
               老币反弹确认分阈值
               <input name="old_rebound_short_confirm_min_score" type="number" min="0" max="10" step="0.1" />
             </label>
-            <h3 class="settings-subsection">妖币多空比策略</h3>
+            <h3 class="settings-subsection">妖币多空比做多</h3>
             <label class="settings-check">
               <input name="top_account_long_enabled" type="checkbox" />
-              <span>启用妖币多空比策略</span>
+              <span>启用妖币多空比做多</span>
             </label>
             <label class="settings-check" title="仅影响妖币策略的新订单；做多信号通过后改为开空。">
               <input name="top_account_long_reverse_orders_enabled" type="checkbox" />
@@ -489,6 +517,39 @@
             <label title="填 0 不限制；成交额超过设置值的币种不进入妖币候选。">
               妖币 24h 最高成交额 (U，0 不限)
               <input name="top_account_long_max_quote_volume_usdt" type="number" min="0" step="any" />
+            </label>
+            <h3 class="settings-subsection">妖币多空比做空</h3>
+            <label class="settings-check">
+              <input name="top_account_short_enabled" type="checkbox" />
+              <span>启用妖币多空比做空</span>
+            </label>
+            <label class="settings-check" title="仅影响妖币做空策略的新订单；做空信号通过后改为开多。">
+              <input name="top_account_short_reverse_orders_enabled" type="checkbox" />
+              <span>妖币做空反向订单</span>
+            </label>
+            <label>
+              5m 大户账户多空比拉取条数
+              <input name="top_account_short_ratio_limit" type="number" min="2" step="1" />
+            </label>
+            <label title="取最新一条之前的最低正数比值作为基准，涨幅达到设定百分比才通过。">
+              大户账户多空比涨幅门槛 (%)
+              <input name="top_account_short_min_rise_pct" type="number" min="0" step="any" />
+            </label>
+            <label>
+              妖币做空 24h 涨幅下限 (%)
+              <input name="top_account_short_min_24h_pct" type="number" step="any" />
+            </label>
+            <label>
+              妖币做空 24h 涨幅上限 (%)
+              <input name="top_account_short_max_24h_pct" type="number" step="any" />
+            </label>
+            <label>
+              妖币做空 24h 最低成交额 (U)
+              <input name="top_account_short_min_quote_volume_usdt" type="number" min="0" step="any" />
+            </label>
+            <label>
+              妖币做空 24h 最高成交额 (U，0 不限)
+              <input name="top_account_short_max_quote_volume_usdt" type="number" min="0" step="any" />
             </label>
             <h3 class="settings-subsection">禁止开仓名单</h3>
             <label class="settings-wide">
