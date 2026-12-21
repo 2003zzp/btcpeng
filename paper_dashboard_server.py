@@ -4335,8 +4335,9 @@ class PaperBot:
         if not passed:
             return False, detail, latest
 
-        share_field = "shortAccount" if rising else "longAccount"
-        share_label = "大户空仓账户占比" if rising else "大户多仓账户占比"
+        share_field, share_label = (
+            ("longAccount", "大户多仓账户占比") if rising else ("shortAccount", "大户空仓账户占比")
+        )
         try:
             share = Decimal(str(latest_row[share_field]))
         except (KeyError, InvalidOperation):

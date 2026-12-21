@@ -24,8 +24,8 @@ class TopAccountLongTest(unittest.TestCase):
         self.assertEqual(path, "/futures/data/topLongShortAccountRatio")
         self.assertEqual(params, {"symbol": "FIGHTUSDT", "period": "5m", "limit": 30})
         rows = [{"timestamp": start - (29-i) * period, "longShortRatio":
-                 "4.07" if i == 5 else "2.1"} for i in range(30)]
-        rows[-1].update(longAccount="0.6774", shortAccount="0.3226")
+                 "0.407" if i == 5 else "0.21"} for i in range(30)]
+        rows[-1].update(longAccount="0.1736", shortAccount="0.8264")
         return list(reversed(rows))
 
     def enable(self):
@@ -44,16 +44,16 @@ class TopAccountLongTest(unittest.TestCase):
         self.assertEqual(path, "/futures/data/topLongShortAccountRatio")
         self.assertEqual(params, {"symbol": "FIGHTUSDT", "period": "5m", "limit": 20})
         # Neither the most recent historical sample nor the highest ratio is the baseline.
-        ratios = ["0", "0.50", *["0.75"] * 17, "0.605"]
+        ratios = ["0", "1.00", *["1.50"] * 17, "1.21"]
         rows = [{"timestamp": self.now - (19 - i) * 300_000, "longShortRatio": ratio}
                 for i, ratio in reversed(list(enumerate(ratios)))]
-        rows[0].update(longAccount="0.3770", shortAccount="0.6230")
+        rows[0].update(longAccount="0.5475", shortAccount="0.4525")
         return rows
 
     def test_latest_side_account_share_is_a_second_strict_gate(self):
         for mode, market, field, label, ratio in (
-            ("top_account_long", self.market, "longAccount", "多仓", "1"),
-            ("top_account_short", self.short_market, "shortAccount", "空仓", "1"),
+            ("top_account_long", self.market, "shortAccount", "空仓", "0.21"),
+            ("top_account_short", self.short_market, "longAccount", "多仓", "1.21"),
         ):
             with self.subTest(mode=mode):
                 self.bot.update_settings({f"{mode}_enabled": True, f"{mode}_reverse_orders_enabled": True})
@@ -85,23 +85,37 @@ class TopAccountLongTest(unittest.TestCase):
 
         def missing_share(*args, **kwargs):
             rows = self.market(*args, **kwargs)
-            del rows[0]["longAccount"]
+            del rows[0]["shortAccount"]
             return rows
 
         signal = self.evaluate(missing_share)[0][0]
         self.assertIn("降幅不足", signal.reject_reason)
         self.assertNotIn("账户占比", signal.reject_reason)
 
+    def test_long_rejects_screenshot_example_when_only_long_share_exceeds_threshold(self):
+        self.enable()
+        self.bot.update_settings({"top_account_long_min_drop_pct": 20, "top_account_long_min_side_account_pct": 55})
+
+        def market(*args, **kwargs):
+            rows = self.market(*args, **kwargs)
+            rows[1]["longShortRatio"] = "2.50"
+            rows[0].update(longShortRatio="1.75", longAccount="0.6359", shortAccount="0.3641")
+            return rows
+
+        signal = self.evaluate(market)[0][0]
+        self.assertIn("降幅达标", signal.reject_reason)
+        self.assertIn("空仓账户占比 36.41%，需 > 55%，未达标", signal.reject_reason)
+
     def test_share_threshold_settings_are_independent_and_applied(self):
         long_key = "top_account_long_min_side_account_pct"
         short_key = "top_account_short_min_side_account_pct"
         self.assertEqual((self.bot.config[long_key], self.bot.config[short_key]), (50, 50))
         self.enable()
-        self.bot.update_settings({long_key: "67.74", short_key: "58.5"})
+        self.bot.update_settings({long_key: "82.64", short_key: "58.5"})
         self.bot.config = self.bot.load_config()
-        self.assertEqual((self.bot.config[long_key], self.bot.config[short_key]), (67.74, 58.5))
-        self.assertIn("67.74%", self.evaluate()[0][0].reject_reason)
-        self.bot.update_settings({long_key: "67.73"})
+        self.assertEqual((self.bot.config[long_key], self.bot.config[short_key]), (82.64, 58.5))
+        self.assertIn("82.64%", self.evaluate()[0][0].reject_reason)
+        self.bot.update_settings({long_key: "82.63"})
         self.assertEqual(self.evaluate()[0][0].reject_reason, "")
         for invalid in ("-1", "101", "NaN"):
             with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "账户占比"):
@@ -121,7 +135,7 @@ class TopAccountLongTest(unittest.TestCase):
 
         def exact(*args, **kwargs):
             rows = self.short_market(*args, **kwargs)
-            rows[0]["longShortRatio"] = "0.60"
+            rows[0]["longShortRatio"] = "1.20"
             return rows
 
         self.assertEqual(self.evaluate(exact, mode=mode)[0][0].reject_reason, "")
@@ -219,8 +233,8 @@ class TopAccountLongTest(unittest.TestCase):
 
     def mid_band_market(self, base, path, params, timeout):
         rows = self.market(base, path, params, timeout)
-        rows[0]["longShortRatio"] = "2.125"
-        rows[24]["longShortRatio"] = "3.125"
+        rows[0]["longShortRatio"] = "0.2125"
+        rows[24]["longShortRatio"] = "0.3125"
         return rows
 
     def test_legacy_kline_bypass_threshold_is_ignored(self):
@@ -239,8 +253,8 @@ class TopAccountLongTest(unittest.TestCase):
         self.assertEqual(self.bot.config.get(key), 2)
 
         rows = [
-            {"timestamp": self.now - 300_000, "longShortRatio": "4"},
-            {"timestamp": self.now, "longShortRatio": "2", "longAccount": "0.6667"},
+            {"timestamp": self.now - 300_000, "longShortRatio": "0.4"},
+            {"timestamp": self.now, "longShortRatio": "0.2", "shortAccount": "0.8333"},
         ]
         signals, request = self.evaluate(lambda *args, **kwargs: rows)
         self.assertEqual(request.call_args.args[2], {"symbol": "FIGHTUSDT", "period": "5m", "limit": 2})
@@ -458,7 +472,7 @@ class TopAccountLongTest(unittest.TestCase):
         def exactly_thirty(base, path, params, timeout):
             rows = self.market(base, path, params, timeout)
             if path.endswith("Ratio"):
-                rows[24]["longShortRatio"] = "3"
+                rows[24]["longShortRatio"] = "0.3"
             return rows
 
         self.bot.update_settings({"top_account_long_min_drop_pct": "30"})
