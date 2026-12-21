@@ -107,6 +107,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "top_account_long_reverse_orders_enabled": False,
     "top_account_long_ratio_limit": 30,
     "top_account_long_min_drop_pct": 30.0,
+    "top_account_long_min_side_account_pct": 50.0,
     "top_account_long_min_24h_pct": 0.0,
     "top_account_long_max_24h_pct": 200.0,
     "top_account_long_min_quote_volume_usdt": 5_000_000.0,
@@ -121,6 +122,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "top_account_short_reverse_orders_enabled": False,
     "top_account_short_ratio_limit": 20,
     "top_account_short_min_rise_pct": 20.0,
+    "top_account_short_min_side_account_pct": 50.0,
     "top_account_short_min_24h_pct": 0.0,
     "top_account_short_max_24h_pct": 200.0,
     "top_account_short_min_quote_volume_usdt": 5_000_000.0,
@@ -695,6 +697,9 @@ class PaperBot:
             ratio_limit = fnum(str(config[limit_key]))
             config[limit_key] = (int(ratio_limit) if ratio_limit >= 2 and ratio_limit.is_integer()
                                  else DEFAULT_CONFIG[limit_key])
+            share_key = f"{mode}_min_side_account_pct"
+            share = fnum(config[share_key], DEFAULT_CONFIG[share_key])
+            config[share_key] = share if 0 <= share <= 100 else DEFAULT_CONFIG[share_key]
             for field in (threshold_field, "min_24h_pct", "max_24h_pct",
                           "min_quote_volume_usdt", "max_quote_volume_usdt"):
                 key = f"{mode}_{field}"
@@ -1242,6 +1247,9 @@ class PaperBot:
             raise ValueError(f"{label}24h涨幅下限不能高于上限")
         if 0 < limits["max_quote_volume_usdt"] < limits["min_quote_volume_usdt"]:
             raise ValueError(f"{label}24h最高成交额不能低于最低成交额，填 0 表示不限")
+        share_key = f"{mode}_min_side_account_pct"
+        if share_key in patch and not 0 <= fnum(patch[share_key], -1) <= 100:
+            raise ValueError(f"{label}账户占比门槛须为 0% 到 100% 之间的有效数字")
         limit_key = f"{mode}_ratio_limit"
         if limit_key in patch:
             limit = fnum(str(patch[limit_key]))
@@ -1388,7 +1396,7 @@ class PaperBot:
         top_account_ints = {f"{mode}_{field}" for mode in TOP_ACCOUNT_MODES for field in ("leverage", "ratio_limit")}
         for mode, (_, threshold_field) in TOP_ACCOUNT_MODES.items():
             allowed.update({f"{mode}_{field}": float for field in (
-                threshold_field, "ratio_limit", "min_24h_pct", "max_24h_pct",
+                threshold_field, "min_side_account_pct", "ratio_limit", "min_24h_pct", "max_24h_pct",
                 "min_quote_volume_usdt", "max_quote_volume_usdt", "margin_per_trade_usdt",
                 "leverage", "limit_offset_pct", "take_profit_roi_pct", "stop_loss_roi_pct",
             )})
@@ -4275,7 +4283,9 @@ class PaperBot:
             return False, f"{label} {pct.normalize():f}% 超过上限 {threshold.normalize():f}%"
         return True, f"{label} {pct.normalize():f}%，未超过上限 {threshold.normalize():f}%"
 
-    def top_account_ratio_check(self, rows: list[Any], threshold: float, *, rising: bool) -> tuple[bool, str, float]:
+    def top_account_ratio_check(
+        self, rows: list[Any], threshold: float, share_threshold: float, *, rising: bool,
+    ) -> tuple[bool, str, float]:
         label = "5m 大户账户多空比"
         series = []
         for index, row in enumerate(rows, start=1):
@@ -4290,20 +4300,20 @@ class PaperBot:
             ratio = fnum(row.get("longShortRatio"), -1)
             if ratio < 0:
                 return False, f"{label}数据不可用：返回的第 {index} 条多空比字段无效", 0.0
-            series.append((stamp, ratio))
-        if len({stamp for stamp, _ in series}) != len(series):
+            series.append((stamp, ratio, row))
+        if len({stamp for stamp, _, _ in series}) != len(series):
             return False, f"{label}数据不可用：时间戳重复", 0.0
-        series.sort()
-        age_ms = int(utc_now().timestamp() * 1000) - series[-1][0]
+        series.sort(key=lambda item: item[0])
+        latest_stamp, latest, latest_row = series[-1]
+        age_ms = int(utc_now().timestamp() * 1000) - latest_stamp
         if age_ms < 0:
             return False, f"{label}数据不可用：最新时间戳晚于服务器时间 {abs(age_ms) / 1000:g} 秒", 0.0
         if age_ms >= 300_000:
             return False, f"{label}数据已过期：最新一条距今已过去 {age_ms / 1000:g} 秒，须小于 300 秒", 0.0
 
-        latest = series[-1][1]
         change_label = "涨幅" if rising else "降幅"
         history_count = len(series) - 1
-        historical = (value for _, value in series[:-1] if value > 0)
+        historical = (value for _, value, _ in series[:-1] if value > 0)
         # For a fixed latest ratio, the lowest positive baseline maximizes the rise;
         # the highest maximizes the drop.
         select_baseline = min if rising else max
@@ -4322,7 +4332,23 @@ class PaperBot:
         extreme = "最低" if rising else "最高"
         detail = (f"{label}{outcome}：前 {history_count} 条{extreme} {baseline:g} → 最新 {latest:g}，"
                   f"{change_label} {change_pct:.2f}%，需 {'≥' if rising else '>'} {threshold:g}%")
-        return passed, detail, latest
+        if not passed:
+            return False, detail, latest
+
+        share_field = "shortAccount" if rising else "longAccount"
+        share_label = "大户空仓账户占比" if rising else "大户多仓账户占比"
+        try:
+            share = Decimal(str(latest_row[share_field]))
+        except (KeyError, InvalidOperation):
+            share = Decimal("NaN")
+        if not share.is_finite() or not 0 <= share <= 1:
+            return False, f"{detail}；第二关：{share_label}不可用，最新一条 {share_field} 缺失或无效", latest
+        share_pct = share * 100
+        share_passed = share_pct > Decimal(str(share_threshold))
+        share_result = "达标" if share_passed else "未达标"
+        return (share_passed,
+                f"{detail}；第二关：{share_label} {share_pct.normalize():f}%，需 > {share_threshold:g}%，{share_result}",
+                latest)
 
     def build_top_account_signals(
         self, tickers: list[dict[str, Any]], open_sides: set[tuple[str, str]] | None, mode: str,
@@ -4337,6 +4363,7 @@ class PaperBot:
         volume_floor = self.config[f"{mode}_min_quote_volume_usdt"]
         volume_ceiling = self.config[f"{mode}_max_quote_volume_usdt"]
         threshold = self.config[f"{mode}_{threshold_field}"]
+        share_threshold = self.config[f"{mode}_min_side_account_pct"]
         ratio_limit = self.config[f"{mode}_ratio_limit"]
         order_side = self.execution_side(signal_side, mode)
         blocked = set(normalize_symbol_list(self.config.get("blocked_symbols", []),
@@ -4370,11 +4397,10 @@ class PaperBot:
             if cache_key not in request_cache:
                 request_cache[cache_key] = self.fetch_top_account_ratio_rows(symbol, ratio_limit)
             rows, error = request_cache[cache_key]
-            ratio_pass, ratio_detail, latest_ratio = ((False, error, 0.0) if error else
-                                                     self.top_account_ratio_check(rows, threshold, rising=rising))
-            reject = "" if ratio_pass else ratio_detail
-            change_label = "涨幅" if rising else "降幅"
-            direction = f"5m 大户账户多空比{change_label}达标" if ratio_pass else "5m 大户账户多空比未通过"
+            passed, detail, latest_ratio = ((False, error, 0.0) if error else
+                                            self.top_account_ratio_check(rows, threshold, share_threshold, rising=rising))
+            reject = "" if passed else detail
+            direction = "5m 多空比与账户占比达标" if passed else "5m 妖币信号未通过"
             reason = self.decision_summary(reject)
             signals.append(Signal(
                 symbol=symbol, side=signal_side, score=0, price=fnum(item["lastPrice"]),
@@ -4382,13 +4408,13 @@ class PaperBot:
                 change_4h_pct=0, change_1h_pct=0, short_move_pct=0, volume_ratio=0,
                 open_interest_usdt=0, open_interest_24h_pct=0, open_interest_4h_pct=0,
                 open_interest_1h_pct=0, funding_rate_pct=0,
-                long_short_ratio=latest_ratio if ratio_pass else 0,
+                long_short_ratio=latest_ratio,
                 volume_4h_ratio=0, taker_long_short_ratio=0, oi_volume_ratio=0,
                 signal_mode=mode, signal_heat_level="normal", market_regime_score=0,
                 market_regime_label="", market_regime_reason="", risk_level="注意",
                 analyzer_direction=direction, analyzer_confidence_pct=0,
-                analyzer_reason=ratio_detail, trigger_reason=direction if ratio_pass else "",
-                reject_reason=reject, decision_summary=reason, decision_steps=[ratio_detail, f"最终结论：{reason}"],
+                analyzer_reason=detail, trigger_reason=direction if passed else "",
+                reject_reason=reject, decision_summary=reason, decision_steps=[detail, f"最终结论：{reason}"],
                 priority="中", signal_model=f"{mode}_v1",
             ))
         return signals

@@ -25,6 +25,7 @@ class TopAccountLongTest(unittest.TestCase):
         self.assertEqual(params, {"symbol": "FIGHTUSDT", "period": "5m", "limit": 30})
         rows = [{"timestamp": start - (29-i) * period, "longShortRatio":
                  "4.07" if i == 5 else "2.1"} for i in range(30)]
+        rows[-1].update(longAccount="0.6774", shortAccount="0.3226")
         return list(reversed(rows))
 
     def enable(self):
@@ -43,9 +44,68 @@ class TopAccountLongTest(unittest.TestCase):
         self.assertEqual(path, "/futures/data/topLongShortAccountRatio")
         self.assertEqual(params, {"symbol": "FIGHTUSDT", "period": "5m", "limit": 20})
         # Neither the most recent historical sample nor the highest ratio is the baseline.
-        ratios = ["0", "1.00", *["1.50"] * 17, "1.21"]
-        return [{"timestamp": self.now - (19 - i) * 300_000, "longShortRatio": ratio}
+        ratios = ["0", "0.50", *["0.75"] * 17, "0.605"]
+        rows = [{"timestamp": self.now - (19 - i) * 300_000, "longShortRatio": ratio}
                 for i, ratio in reversed(list(enumerate(ratios)))]
+        rows[0].update(longAccount="0.3770", shortAccount="0.6230")
+        return rows
+
+    def test_latest_side_account_share_is_a_second_strict_gate(self):
+        for mode, market, field, label, ratio in (
+            ("top_account_long", self.market, "longAccount", "多仓", "1"),
+            ("top_account_short", self.short_market, "shortAccount", "空仓", "1"),
+        ):
+            with self.subTest(mode=mode):
+                self.bot.update_settings({f"{mode}_enabled": True, f"{mode}_reverse_orders_enabled": True})
+
+                def rows_with_share(*args, **kwargs):
+                    rows = market(*args, **kwargs)
+                    latest = rows[0]
+                    latest["longShortRatio"] = ratio
+                    latest.pop(field)
+                    rows[-1][field] = "0.99"
+                    if share is not None:
+                        latest[field] = share
+                    return list(reversed(rows))
+
+                for share, expected in (("0.50", f"{label}账户占比"), ("0.49", f"{label}账户占比"),
+                                        (None, field), ("NaN", field), ("1.01", field), ("0.5001", "")):
+                    with self.subTest(share=share):
+                        signals, request = self.evaluate(rows_with_share, mode=mode)
+                        if expected:
+                            self.assertIn(expected, signals[0].reject_reason)
+                        else:
+                            self.assertEqual(signals[0].reject_reason, "")
+                            self.assertIn("50.01%", signals[0].analyzer_reason)
+                        request.assert_called_once()
+
+    def test_ratio_rejection_does_not_run_share_check(self):
+        self.enable()
+        self.bot.update_settings({"top_account_long_min_drop_pct": 99})
+
+        def missing_share(*args, **kwargs):
+            rows = self.market(*args, **kwargs)
+            del rows[0]["longAccount"]
+            return rows
+
+        signal = self.evaluate(missing_share)[0][0]
+        self.assertIn("降幅不足", signal.reject_reason)
+        self.assertNotIn("账户占比", signal.reject_reason)
+
+    def test_share_threshold_settings_are_independent_and_applied(self):
+        long_key = "top_account_long_min_side_account_pct"
+        short_key = "top_account_short_min_side_account_pct"
+        self.assertEqual((self.bot.config[long_key], self.bot.config[short_key]), (50, 50))
+        self.enable()
+        self.bot.update_settings({long_key: "67.74", short_key: "58.5"})
+        self.bot.config = self.bot.load_config()
+        self.assertEqual((self.bot.config[long_key], self.bot.config[short_key]), (67.74, 58.5))
+        self.assertIn("67.74%", self.evaluate()[0][0].reject_reason)
+        self.bot.update_settings({long_key: "67.73"})
+        self.assertEqual(self.evaluate()[0][0].reject_reason, "")
+        for invalid in ("-1", "101", "NaN"):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "账户占比"):
+                self.bot.update_settings({short_key: invalid})
 
     def test_short_rise_uses_lowest_positive_baseline_and_includes_threshold(self):
         mode = "top_account_short"
@@ -61,7 +121,7 @@ class TopAccountLongTest(unittest.TestCase):
 
         def exact(*args, **kwargs):
             rows = self.short_market(*args, **kwargs)
-            rows[0]["longShortRatio"] = "1.20"
+            rows[0]["longShortRatio"] = "0.60"
             return rows
 
         self.assertEqual(self.evaluate(exact, mode=mode)[0][0].reject_reason, "")
@@ -180,7 +240,7 @@ class TopAccountLongTest(unittest.TestCase):
 
         rows = [
             {"timestamp": self.now - 300_000, "longShortRatio": "4"},
-            {"timestamp": self.now, "longShortRatio": "2"},
+            {"timestamp": self.now, "longShortRatio": "2", "longAccount": "0.6667"},
         ]
         signals, request = self.evaluate(lambda *args, **kwargs: rows)
         self.assertEqual(request.call_args.args[2], {"symbol": "FIGHTUSDT", "period": "5m", "limit": 2})

@@ -75,7 +75,7 @@ class FrontendSettingsTest(unittest.TestCase):
     def test_settings_keep_unique_controls_across_hidden_panels(self):
         parser = InputNameParser()
         parser.feed(Path("web/index.html").read_text(encoding="utf-8"))
-        self.assertEqual(len(parser.named_controls), 128)
+        self.assertEqual(len(parser.named_controls), 130)
         self.assertEqual(len(parser.named_controls), len(set(parser.named_controls)))
         self.assertNotIn("old_rebound_short_min_history_days", parser.named_controls)
         self.assertNotIn("trade_direction_mode", parser.named_controls)
@@ -125,6 +125,13 @@ class FrontendSettingsTest(unittest.TestCase):
                              parser.input_attrs[f"top_account_long_{suffix}"]["type"])
         self.assertEqual(parser.input_attrs["top_account_short_min_rise_pct"]["step"], "any")
         self.assertIn("top_account_short_entry_type", parser.select_names)
+
+    def test_top_account_strategies_expose_independent_account_share_settings(self):
+        parser = InputNameParser()
+        parser.feed(Path("web/index.html").read_text(encoding="utf-8"))
+        for side in ("long", "short"):
+            attrs = parser.input_attrs[f"top_account_{side}_min_side_account_pct"]
+            self.assertEqual((attrs["type"], attrs["step"]), ("number", "any"))
 
     def test_old_rebound_15m_drop_limit_is_editable(self):
         parser = InputNameParser()
