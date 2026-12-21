@@ -1305,6 +1305,19 @@ td:first-child {
   cursor: help;
 }
 
+.candidate-continuation td:first-child {
+  position: static;
+  background: transparent;
+}
+
+.candidate-detail {
+  display: block;
+  width: 32ch;
+  line-height: 1.5;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 .next-action {
   min-width: 76px;
   min-height: 24px;

@@ -519,7 +519,7 @@ function render(payload) {
   renderPositions(state.positions || []);
   renderHistory(state.trade_history || []);
   renderEvents(state.events || []);
-  renderCharts(state.candidates || []);
+  renderCharts((state.candidates || []).filter((row) => !row.scan_deferred));
 }
 
 function setupCanvas(canvas) {
@@ -872,6 +872,7 @@ function renderCharts(rows) {
 }
 
 function candidateNextAction(row) {
+  if (row.scan_deferred) return "等待轮扫";
   const reject = String(row.reject_reason || "");
   const summary = String(row.decision_summary || "");
   const decisionText = `${reject} ${summary}`;
@@ -1013,12 +1014,18 @@ function renderCandidates(rows) {
     els.candidateRows.innerHTML = `<tr><td colspan="25" class="empty">候选表空</td></tr>`;
     return;
   }
-  els.candidateRows.innerHTML = rows
-    .map((row) => {
-      const reject = row.reject_reason || "待开仓";
+  const grouped = new Map();
+  for (const row of rows) {
+    if (!grouped.has(row.symbol)) grouped.set(row.symbol, []);
+    grouped.get(row.symbol).push(row);
+  }
+  els.candidateRows.innerHTML = [...grouped.values()]
+    .flatMap((group) => group.map((row, index) => {
+      const isTopAccount = isTopAccountMode(row.signal_mode);
+      const reject = row.reject_reason || (row.decision_summary?.includes("已提交") ? "-" : "待开仓");
       const decisionSteps = Array.isArray(row.decision_steps) ? row.decision_steps : [];
       const decisionTitle = decisionSteps.length ? decisionSteps.join("\n") : row.decision_summary || reject;
-      const decisionText = row.decision_summary || reject;
+      const decisionText = (isTopAccount && row.analyzer_reason) || row.decision_summary || reject;
       const riskCls = row.risk_level === "危险" ? "risk-high" : row.risk_level === "注意" ? "risk-watch" : "risk-ok";
       const modeBadge = candidateModeBadge(row);
       const regimeScore = Number(row.market_regime_score || 0);
@@ -1027,8 +1034,8 @@ function renderCandidates(rows) {
       const confirmDisplay = candidateConfirmDisplay(row);
       const primaryScore = candidatePrimaryScore(row);
       return `
-        <tr>
-          <td>${row.symbol}</td>
+        <tr class="${index ? "candidate-continuation" : ""}">
+          ${index ? "" : `<td rowspan="${group.length}">${escapeHtml(row.symbol)}</td>`}
           <td><span class="score-badge mode-badge ${modeBadge.className}" title="${titleText(row.signal_mode || "strong_momentum")}">${escapeHtml(modeBadge.text)}</span></td>
           <td><span class="score-badge" title="${titleText(primaryScore.title)}">${primaryScore.text}</span></td>
           <td>${sidePill(row.side)}</td>
@@ -1036,10 +1043,11 @@ function renderCandidates(rows) {
           <td class="${confirmDisplay.passed ? "positive" : "danger"}" title="${titleText(confirmDisplay.title)}">${confirmDisplay.text}</td>
           <td title="${titleText(row.market_regime_reason || "-")}"><span class="score-badge">${escapeHtml(regimeText)}</span></td>
           <td><span class="next-action" title="${titleText(decisionTitle)}">${escapeHtml(nextAction)}</span></td>
-          <td>${reject}</td>
-          <td><span class="decision-chain" title="${titleText(decisionTitle)}">${escapeHtml(decisionText)}</span></td>
+          <td>${isTopAccount ? `<span class="candidate-detail">${escapeHtml(reject)}</span>` : escapeHtml(reject)}</td>
+          <td><span class="${isTopAccount ? "candidate-detail" : "decision-chain"}" title="${titleText(decisionTitle)}">${escapeHtml(decisionText)}</span></td>
           <td>${price(row.price)} U</td>
           <td class="${signedClass(row.change_24h_pct)}">${signedPct(row.change_24h_pct)}</td>
+          ${row.scan_deferred ? `<td colspan="13">-</td>` : `
           <td class="${signedClass(row.change_4h_pct)}">${signedPct(row.change_4h_pct)}</td>
           <td class="${signedClass(row.change_1h_pct)}">${signedPct(row.change_1h_pct)}</td>
           <td>${compactUsd(row.open_interest_usdt)}</td>
@@ -1052,10 +1060,10 @@ function renderCandidates(rows) {
           <td>${Number(row.taker_long_short_ratio || 0).toFixed(2)}</td>
           <td>${Number(row.oi_volume_ratio || 0).toFixed(1)}</td>
           <td><span class="risk-chip ${riskCls}">${row.risk_level || "正常"}</span></td>
-          <td class="priority">${row.priority}</td>
+          <td class="priority">${row.priority}</td>`}
         </tr>
       `;
-    })
+    }))
     .join("");
 }
 

@@ -1649,6 +1649,7 @@ class PaperBot:
                         pos["last_price"] = price_map[pos["symbol"]]
                 open_sides = set(self.entries_by_side(self.state.get("positions", [])))
             set_scan_stage("build_signals")
+            unscanned: dict[str, list[dict[str, Any]]] = {}
             if self.crypto_classification_error:
                 signals = []
                 with self.lock:
@@ -1658,10 +1659,17 @@ class PaperBot:
                 signals = self.build_signals(tickers, open_sides)
                 top_account_requests = {}
                 for mode in TOP_ACCOUNT_MODES:
-                    signals.extend(self.build_top_account_signals(tickers, open_sides, mode, top_account_requests))
+                    signals.extend(self.build_top_account_signals(
+                        tickers, open_sides, mode, top_account_requests, unscanned=unscanned,
+                    ))
                 signals.extend(self.build_tradfi_signals(tickers, open_sides))
             with self.lock:
-                self.state["candidates"] = [signal.__dict__ for signal in signals]
+                visible_symbols = dict.fromkeys(signal.symbol for signal in signals)
+                visible_symbols.update(dict.fromkeys(row["symbol"] for row in self.tracked_limit_entries()))
+                self.state["candidates"] = [
+                    *(signal.__dict__ for signal in signals),
+                    *(row for symbol in visible_symbols for row in unscanned.get(symbol, ())),
+                ]
                 self.record_signal_review_scan(signals)
                 self.persist()
             set_scan_stage("open_positions")
@@ -4354,6 +4362,7 @@ class PaperBot:
     def build_top_account_signals(
         self, tickers: list[dict[str, Any]], open_sides: set[tuple[str, str]] | None, mode: str,
         request_cache: dict[tuple[str, int], tuple[list[Any], str]] | None = None,
+        *, unscanned: dict[str, list[dict[str, Any]]] | None = None,
     ) -> list[Signal]:
         if not self.config[f"{mode}_enabled"]:
             return []
@@ -4385,14 +4394,23 @@ class PaperBot:
         if not candidates:
             return []
         candidates.sort(key=lambda item: (-fnum(item["quoteVolume"]), item["symbol"]))
-        limit = int(self.config.get("max_candidates_per_scan", 18))
-        if limit <= 0:
-            return []
+        limit = max(0, int(self.config.get("max_candidates_per_scan", 18)))
         start = max(0, int(self.state.get("scan_count", 0)) - 1) * limit % len(candidates) if len(candidates) > limit else 0
+        rotated = candidates[start:] + candidates[:start]
+        if unscanned is not None:
+            detail = "已符合 24h 涨幅和成交额筛选，等待轮到该策略检查多空比与账户占比"
+            for item in rotated[limit:]:
+                unscanned.setdefault(item["symbol"], []).append({
+                    "symbol": item["symbol"], "signal_mode": mode, "side": signal_side,
+                    "price": fnum(item["lastPrice"]), "change_24h_pct": fnum(item["priceChangePercent"]),
+                    "scan_deferred": True, "analyzer_direction": "尚未检查",
+                    "reject_reason": "符合筛选，本轮未扫描", "analyzer_reason": detail,
+                    "decision_steps": [detail],
+                })
         if request_cache is None:
             request_cache = {}
         signals = []
-        for item in (candidates[start:] + candidates[:start])[:limit]:
+        for item in rotated[:limit]:
             symbol = item["symbol"]
             cache_key = (symbol, ratio_limit)
             if cache_key not in request_cache:

@@ -157,6 +157,45 @@ class TopAccountLongTest(unittest.TestCase):
         self.assertIn("降幅不足", long.reject_reason)
         self.assertEqual(short.reject_reason, "")
 
+    def test_scan_displays_eligible_other_mode_without_evaluating_it_outside_budget(self):
+        self.bot.update_settings({
+            "top_account_long_enabled": True, "top_account_short_enabled": True,
+            "top_account_long_min_quote_volume_usdt": 20_000_000,
+            "top_account_short_min_quote_volume_usdt": 500_000,
+            "top_account_long_max_24h_pct": 50, "max_candidates_per_scan": 1,
+        })
+        focus = {**self.ticker, "quoteVolume": "30000000"}
+        other = {**self.ticker, "symbol": "OTHERUSDT", "quoteVolume": "60000000", "priceChangePercent": "100"}
+        invisible = {**self.ticker, "symbol": "SMALLUSDT", "quoteVolume": "8000000"}
+        self.bot.crypto_symbols.update({"OTHERUSDT", "SMALLUSDT"})
+        self.bot.fetch_tickers = Mock(return_value=[focus, other, invisible])
+        self.bot.sync_exchange_state = Mock()
+        self.bot.update_signal_future_returns = Mock()
+        self.bot.build_signals = Mock(return_value=[])
+        self.bot.record_signal_review_scan = Mock()
+        self.bot.open_from_signals = Mock(return_value=0)
+        self.bot.fetch_top_account_ratio_rows = Mock(
+            side_effect=lambda symbol, limit: ([], f"{symbol} {limit} 条大户数据拉取失败")
+        )
+
+        self.bot.scan_once()
+
+        self.assertEqual([call.args for call in self.bot.fetch_top_account_ratio_rows.call_args_list],
+                         [("FIGHTUSDT", 30), ("OTHERUSDT", 20)])
+        rows = {(row["symbol"], row["signal_mode"]): row for row in self.bot.snapshot()["state"]["candidates"]}
+        self.assertEqual(set(rows), {("FIGHTUSDT", "top_account_long"), ("FIGHTUSDT", "top_account_short"),
+                                     ("OTHERUSDT", "top_account_short")})
+        long = rows["FIGHTUSDT", "top_account_long"]
+        self.assertIn("拉取失败", long["reject_reason"])
+        self.assertIn("30 条", long["analyzer_reason"])
+        short = rows["FIGHTUSDT", "top_account_short"]
+        self.assertTrue(short["scan_deferred"])
+        self.assertIn("本轮未扫描", short["reject_reason"])
+        self.assertIn("符合", short["analyzer_reason"])
+        for callback in (self.bot.record_signal_review_scan, self.bot.open_from_signals):
+            self.assertEqual([(row.symbol, row.signal_mode) for row in callback.call_args.args[0]],
+                             [("FIGHTUSDT", "top_account_long"), ("OTHERUSDT", "top_account_short")])
+
     def test_short_settings_save_independently_and_filter_before_request(self):
         self.enable()
         mode = "top_account_short"
