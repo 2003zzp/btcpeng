@@ -241,24 +241,24 @@
                 <option value="LIMIT">限价挂单</option>
               </select>
             </label>
-            <label title="仅限价挂单生效：按合约最新成交价向下回调，止盈止损以挂单价为基准。">
-              妖币限价挂单回调 (%)
+            <label title="仅限价挂单生效：以最新成交价为基准，做多向下、反向做空向上偏移。">
+              妖币限价挂单偏移 (%)
               <input name="top_account_long_limit_offset_pct" type="number" min="0" step="any" />
             </label>
             <label>
-              妖币做多保证金 (U)
+              妖币保证金 (U)
               <input name="top_account_long_margin_per_trade_usdt" type="number" step="any" />
             </label>
             <label>
-              妖币做多杠杆 (x)
+              妖币杠杆 (x)
               <input name="top_account_long_leverage" type="number" min="1" step="1" />
             </label>
             <label title="按仓位 ROI 计算，只影响本策略以后新开的订单。">
-              妖币做多初始止盈 ROI (%)
+              妖币初始止盈 ROI (%)
               <input name="top_account_long_take_profit_roi_pct" type="number" step="any" />
             </label>
             <label title="填写正数，按仓位亏损 ROI 计算，只影响本策略以后新开的订单。">
-              妖币做多初始止损 ROI (%)
+              妖币初始止损 ROI (%)
               <input name="top_account_long_stop_loss_roi_pct" type="number" step="any" />
             </label>
             <h3 class="settings-subsection">全局保护单</h3>
@@ -460,7 +460,11 @@
             <h3 class="settings-subsection">妖币多空比策略</h3>
             <label class="settings-check">
               <input name="top_account_long_enabled" type="checkbox" />
-              <span>启用妖币多空比做多</span>
+              <span>启用妖币多空比策略</span>
+            </label>
+            <label class="settings-check" title="仅影响妖币策略的新订单；做多信号通过后改为开空。">
+              <input name="top_account_long_reverse_orders_enabled" type="checkbox" />
+              <span>妖币反向订单</span>
             </label>
             <label>
               5m 大户账户多空比拉取条数
@@ -481,6 +485,10 @@
             <label>
               妖币 24h 最低成交额 (U)
               <input name="top_account_long_min_quote_volume_usdt" type="number" min="0" step="any" />
+            </label>
+            <label title="填 0 不限制；成交额超过设置值的币种不进入妖币候选。">
+              妖币 24h 最高成交额 (U，0 不限)
+              <input name="top_account_long_max_quote_volume_usdt" type="number" min="0" step="any" />
             </label>
             <h3 class="settings-subsection">禁止开仓名单</h3>
             <label class="settings-wide">

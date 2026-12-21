@@ -75,7 +75,7 @@ class FrontendSettingsTest(unittest.TestCase):
     def test_settings_keep_unique_controls_across_hidden_panels(self):
         parser = InputNameParser()
         parser.feed(Path("web/index.html").read_text(encoding="utf-8"))
-        self.assertEqual(len(parser.named_controls), 112)
+        self.assertEqual(len(parser.named_controls), 114)
         self.assertEqual(len(parser.named_controls), len(set(parser.named_controls)))
         self.assertNotIn("old_rebound_short_min_history_days", parser.named_controls)
         self.assertNotIn("trade_direction_mode", parser.named_controls)
@@ -98,7 +98,7 @@ class FrontendSettingsTest(unittest.TestCase):
         count_attrs = parser.input_attrs.get("top_account_long_ratio_limit", {})
         self.assertEqual((count_attrs.get("type"), count_attrs.get("step")), ("number", "1"))
         self.assertNotIn("max", count_attrs)
-        for suffix in ("min_drop_pct", "min_24h_pct", "max_24h_pct", "min_quote_volume_usdt"):
+        for suffix in ("min_drop_pct", "min_24h_pct", "max_24h_pct", "min_quote_volume_usdt", "max_quote_volume_usdt"):
             attrs = parser.input_attrs[f"top_account_long_{suffix}"]
             self.assertEqual(attrs["step"], "any")
             self.assertNotIn("max", attrs)
@@ -307,7 +307,7 @@ class FrontendSettingsTest(unittest.TestCase):
         parser.feed(html)
 
         self.assertNotIn("reverse_orders_enabled", parser.input_names)
-        for mode in ("old_rebound_short", "pre_start_long"):
+        for mode in ("old_rebound_short", "pre_start_long", "top_account_long"):
             self.assertEqual(parser.input_attrs[f"{mode}_reverse_orders_enabled"]["type"], "checkbox")
         self.assertIn("pre_start_entry_type", parser.select_names)
         self.assertEqual(parser.input_attrs.get("pre_start_dual_orders_enabled", {}).get("type"), "checkbox")

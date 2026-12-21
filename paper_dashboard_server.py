@@ -100,11 +100,13 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "old_rebound_whitelist_symbols": [],
     "pre_start_long_enabled": False,
     "top_account_long_enabled": False,
+    "top_account_long_reverse_orders_enabled": False,
     "top_account_long_ratio_limit": 30,
     "top_account_long_min_drop_pct": 30.0,
     "top_account_long_min_24h_pct": 0.0,
     "top_account_long_max_24h_pct": 200.0,
     "top_account_long_min_quote_volume_usdt": 5_000_000.0,
+    "top_account_long_max_quote_volume_usdt": 0.0,
     "top_account_long_margin_per_trade_usdt": None,
     "top_account_long_leverage": None,
     "top_account_long_entry_type": "MARKET",
@@ -675,9 +677,11 @@ class PaperBot:
             else DEFAULT_CONFIG["top_account_long_ratio_limit"]
         )
         for key in ("top_account_long_min_drop_pct", "top_account_long_min_24h_pct",
-                    "top_account_long_max_24h_pct", "top_account_long_min_quote_volume_usdt"):
+                    "top_account_long_max_24h_pct", "top_account_long_min_quote_volume_usdt",
+                    "top_account_long_max_quote_volume_usdt"):
             config[key] = fnum(config.get(key), DEFAULT_CONFIG[key])
-        for key in ("top_account_long_min_drop_pct", "top_account_long_min_quote_volume_usdt"):
+        for key in ("top_account_long_min_drop_pct", "top_account_long_min_quote_volume_usdt",
+                    "top_account_long_max_quote_volume_usdt"):
             if config[key] < 0:
                 config[key] = DEFAULT_CONFIG[key]
         for key in ("tradfi_min_24h_change_pct", "tradfi_max_4h_change_pct",
@@ -1228,11 +1232,13 @@ class PaperBot:
             "old_rebound_whitelist_min_24h_change_pct": float,
             "pre_start_long_enabled": str,
             "top_account_long_enabled": str,
+            "top_account_long_reverse_orders_enabled": str,
             "top_account_long_ratio_limit": float,
             "top_account_long_min_drop_pct": float,
             "top_account_long_min_24h_pct": float,
             "top_account_long_max_24h_pct": float,
             "top_account_long_min_quote_volume_usdt": float,
+            "top_account_long_max_quote_volume_usdt": float,
             "top_account_long_margin_per_trade_usdt": float,
             "top_account_long_leverage": float,
             "top_account_long_entry_type": str,
@@ -1347,14 +1353,18 @@ class PaperBot:
             ratio_limits = {key: fnum(patch.get(key, self.config[key]), float("nan")) for key in (
                 "top_account_long_min_drop_pct", "top_account_long_min_24h_pct",
                 "top_account_long_max_24h_pct", "top_account_long_min_quote_volume_usdt",
+                "top_account_long_max_quote_volume_usdt",
             )}
             if not all(math.isfinite(value) for value in ratio_limits.values()):
                 raise ValueError("妖币多空比策略参数须为有效数字")
             if any(ratio_limits[key] < 0 for key in ("top_account_long_min_drop_pct",
-                   "top_account_long_min_quote_volume_usdt")):
-                raise ValueError("妖币多空比降幅门槛和成交额下限不能为负")
+                   "top_account_long_min_quote_volume_usdt", "top_account_long_max_quote_volume_usdt")):
+                raise ValueError("妖币多空比降幅门槛和成交额上下限不能为负")
             if ratio_limits["top_account_long_min_24h_pct"] > ratio_limits["top_account_long_max_24h_pct"]:
                 raise ValueError("妖币多空比策略24h涨幅下限不能高于上限")
+            volume_ceiling = ratio_limits["top_account_long_max_quote_volume_usdt"]
+            if 0 < volume_ceiling < ratio_limits["top_account_long_min_quote_volume_usdt"]:
+                raise ValueError("妖币 24h 最高成交额不能低于最低成交额，填 0 表示不限")
             if "top_account_long_ratio_limit" in patch:
                 ratio_limit = fnum(str(patch["top_account_long_ratio_limit"]))
                 if ratio_limit < 2 or not ratio_limit.is_integer():
@@ -2341,7 +2351,7 @@ class PaperBot:
     def execution_side(self, signal_side: str, signal_mode: str) -> str:
         """反向订单只在执行层翻转方向，原始策略信号方向保留供归因。"""
         original_side = str(signal_side).upper()
-        if (signal_mode not in {"old_rebound_short", "pre_start_long"}
+        if (signal_mode not in {"old_rebound_short", "pre_start_long", "top_account_long"}
                 or not self.config.get(f"{signal_mode}_reverse_orders_enabled", False)):
             return original_side
         return "SHORT" if original_side == "LONG" else "LONG"
@@ -2502,8 +2512,7 @@ class PaperBot:
                 prefix = f"tradfi_{execution_side.lower()}"
                 if self.config[f"{prefix}_entry_type"] == "LIMIT":
                     limit_offset = self.config[f"{prefix}_limit_offset_pct"]
-            elif (signal.signal_mode == "old_rebound_short"
-                  or (signal.signal_mode == "top_account_long" and execution_side == "LONG")):
+            elif signal.signal_mode in {"old_rebound_short", "top_account_long"}:
                 if self.config[f"{signal.signal_mode}_entry_type"] == "LIMIT":
                     limit_offset = self.config[f"{signal.signal_mode}_limit_offset_pct"]
         if reverse_order:
@@ -2567,15 +2576,11 @@ class PaperBot:
             or fnum(self.round_price(symbol_info, take_profit)) <= 0
         ):
             raise RuntimeError("本策略初始止盈或止损 ROI 对当前杠杆无效，未提交开仓")
-        if signal.signal_mode == "top_account_long" and not (
-            fnum(self.round_price(symbol_info, stop_price)) < signal.price
-            < fnum(self.round_price(symbol_info, take_profit))
-        ):
-            raise RuntimeError("妖币多空比策略初始止盈或止损 ROI 不符合合约价格步长，未提交开仓")
-        if reverse_order:
+        if signal.signal_mode == "top_account_long" or reverse_order:
             lower, upper = (stop_price, take_profit) if execution_side == "LONG" else (take_profit, stop_price)
             if not 0 < fnum(self.round_price(symbol_info, lower)) < signal.price < fnum(self.round_price(symbol_info, upper)):
-                raise RuntimeError("反向订单初始止盈或止损 ROI 不符合合约价格步长，未提交开仓")
+                label = "妖币多空比策略" if signal.signal_mode == "top_account_long" else "反向订单"
+                raise RuntimeError(f"{label}初始止盈或止损 ROI 不符合合约价格步长，未提交开仓")
         if not prepared_hedge:
             qty_text = self.round_quantity(symbol_info, notional / signal.price)
         if fnum(qty_text) <= 0:
@@ -4244,7 +4249,9 @@ class PaperBot:
         low = self.config["top_account_long_min_24h_pct"]
         high = self.config["top_account_long_max_24h_pct"]
         volume_floor = self.config["top_account_long_min_quote_volume_usdt"]
+        volume_ceiling = self.config["top_account_long_max_quote_volume_usdt"]
         threshold = self.config["top_account_long_min_drop_pct"]
+        order_side = self.execution_side("LONG", "top_account_long")
         blocked = set(normalize_symbol_list(self.config.get("blocked_symbols", []),
                                             str(self.config.get("quote_asset", "USDT"))))
         pending = {entry["symbol"] for entry in self.tracked_limit_entries()}
@@ -4254,10 +4261,11 @@ class PaperBot:
             if (symbol := item.get("symbol")) in self.crypto_symbols
             and item.get("_crypto_candidate_allowed") is not False
             and symbol not in blocked and symbol not in pending and symbol not in open_symbols
-            and "LONG" not in cooling.get(symbol, ())
+            and order_side not in cooling.get(symbol, ())
             and fnum(item.get("lastPrice")) > 0
             and low <= fnum(item.get("priceChangePercent"), float("nan")) <= high
-            and fnum(item.get("quoteVolume"), -1) >= volume_floor
+            and (quote_volume := fnum(item.get("quoteVolume"), -1)) >= volume_floor
+            and (volume_ceiling == 0 or quote_volume <= volume_ceiling)
         ]
         if not candidates:
             return []
@@ -4926,7 +4934,7 @@ class PaperBot:
             if not self.config.get("top_account_long_enabled", False):
                 return "妖币多空比策略已关闭"
             if side != "LONG":
-                return "妖币多空比策略只允许做多"
+                return "妖币多空比策略只接受原始做多信号"
         if signal_mode == "strong_momentum":
             if side == "LONG" and not self.config.get("strong_long_enabled", True):
                 return "强波动池做多已关闭"

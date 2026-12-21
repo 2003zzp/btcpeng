@@ -179,6 +179,88 @@ class TopAccountLongTest(unittest.TestCase):
         self.assertEqual(self.bot.execution_side(signal.side, signal.signal_mode), "LONG")
         self.assertTrue(self.bot.strategy_direction_reject_reason(signal.signal_mode, "SHORT"))
 
+    def test_max_volume_is_optional_and_includes_the_boundary(self):
+        self.enable()
+        key = "top_account_long_max_quote_volume_usdt"
+        self.assertEqual(self.bot.config[key], 0)
+        self.bot.update_settings({key: "5000000"})
+        self.assertEqual(self.bot.load_config()[key], 5_000_000)
+        self.assertEqual(self.evaluate()[0][0].reject_reason, "")
+        self.ticker["quoteVolume"] = "5000000.01"
+        signals, request = self.evaluate()
+        self.assertEqual(signals, [])
+        request.assert_not_called()
+        self.bot.update_settings({key: "0"})
+        self.assertEqual(self.evaluate()[0][0].reject_reason, "")
+        for invalid in ("-1", "nan", "4999999"):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "成交额|有效数字"):
+                self.bot.update_settings({key: invalid})
+
+    def test_reverse_setting_persists_and_filters_the_actual_side_for_cooldown(self):
+        self.enable()
+        key = "top_account_long_reverse_orders_enabled"
+        self.assertFalse(self.bot.config[key])
+        self.bot.update_settings({key: "true"})
+        self.bot.config = self.bot.load_config()
+        self.assertTrue(self.bot.config[key])
+        cooling = Mock(return_value={self.ticker["symbol"]: {"LONG"}})
+        self.bot.cooldown_sides_by_symbol = cooling
+        signals, _ = self.evaluate()
+        self.assertEqual((signals[0].side, signals[0].reject_reason), ("LONG", ""))
+        self.assertEqual(self.bot.execution_side(signals[0].side, signals[0].signal_mode), "SHORT")
+        cooling.return_value[self.ticker["symbol"]] = {"SHORT"}
+        signals, request = self.evaluate()
+        self.assertEqual(signals, [])
+        request.assert_not_called()
+        self.bot.update_settings({key: "false"})
+        self.assertEqual(self.evaluate()[0][0].reject_reason, "")
+
+    def test_reverse_market_and_limit_orders_use_short_side_and_protection(self):
+        self.enable()
+        self.bot.update_settings({
+            "top_account_long_reverse_orders_enabled": "true",
+            "top_account_long_take_profit_roi_pct": 20,
+            "top_account_long_stop_loss_roi_pct": 12,
+            "top_account_long_limit_offset_pct": 5,
+        })
+        self.bot.get_available_balance = Mock(return_value=1000)
+        self.bot.ensure_exchange_settings = Mock(return_value=4)
+        self.bot.exposure_pct = Mock(return_value=0)
+        self.bot.latest_contract_price = Mock(return_value=200)
+        info = {"underlyingType": "COIN", "contractType": "PERPETUAL",
+                "filters": [{"filterType": "PRICE_FILTER", "tickSize": "0.01"},
+                            {"filterType": "LOT_SIZE", "stepSize": "0.001"}]}
+        self.bot.get_exchange_symbols = Mock(return_value={self.ticker["symbol"]: info})
+        self.bot.get_market_exchange_symbols = self.bot.get_exchange_symbols
+        self.bot.publish_square_open_position_async = Mock()
+        self.bot.stop_loss_cooldown_reason = Mock(return_value="")
+
+        signal = self.evaluate()[0][0]
+        signal.price = 100
+        submit = Mock(side_effect=[{"orderId": 1}, {"algoId": 2}, {"algoId": 3}])
+        self.bot.signed_exchange_request_position_aware = submit
+        self.assertEqual(self.bot.open_from_signals([signal]), 1)
+        self.bot.stop_loss_cooldown_reason.assert_called_once_with(signal.symbol, "SHORT")
+        calls = submit.call_args_list
+        self.assertEqual((calls[0].args[2]["side"], calls[0].args[2]["type"]), ("SELL", "MARKET"))
+        self.assertEqual([(call.args[2]["side"], float(call.args[2]["triggerPrice"])) for call in calls[1:]],
+                         [("BUY", 103), ("BUY", 95)])
+        record = self.bot.state["open_order_history"][0]
+        self.assertEqual((record["original_side"], record["side"], record["reverse_order"]), ("LONG", "SHORT", True))
+        self.bot.latest_contract_price.assert_not_called()
+
+        self.bot.update_settings({"top_account_long_entry_type": "LIMIT"})
+        signal = self.evaluate()[0][0]
+        submit = Mock(return_value={"orderId": 4, "status": "NEW"})
+        self.bot.signed_exchange_request_position_aware = submit
+        self.assertEqual(self.bot.open_from_signals([signal]), 0)
+        submit.assert_called_once()
+        params = submit.call_args.args[2]
+        self.assertEqual((params["side"], params["type"], params["price"]), ("SELL", "LIMIT", "210"))
+        entry, = self.bot.tracked_limit_entries()
+        self.assertEqual((entry["side"], entry["stop_price"], entry["take_profit"]), ("SHORT", "216.3", "199.5"))
+        self.assertTrue(entry["reverse_order"])
+
     def test_signals_from_two_pools_do_not_duplicate_orders_or_review_ids(self):
         self.enable()
         new_signal = self.evaluate()[0][0]
