@@ -28,7 +28,7 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_DOWN
+from decimal import Decimal, DecimalException, InvalidOperation, ROUND_CEILING, ROUND_DOWN
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -108,6 +108,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "top_account_long_ratio_limit": 30,
     "top_account_long_min_drop_pct": 30.0,
     "top_account_long_min_side_account_pct": 50.0,
+    "top_account_long_funding_abs_max_pct": 1.0,
     "top_account_long_min_24h_pct": 0.0,
     "top_account_long_max_24h_pct": 200.0,
     "top_account_long_min_quote_volume_usdt": 5_000_000.0,
@@ -123,6 +124,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "top_account_short_ratio_limit": 20,
     "top_account_short_min_rise_pct": 20.0,
     "top_account_short_min_side_account_pct": 50.0,
+    "top_account_short_funding_abs_max_pct": 1.0,
     "top_account_short_min_24h_pct": 0.0,
     "top_account_short_max_24h_pct": 200.0,
     "top_account_short_min_quote_volume_usdt": 5_000_000.0,
@@ -262,7 +264,7 @@ class Signal:
     open_interest_24h_pct: float
     open_interest_4h_pct: float
     open_interest_1h_pct: float
-    funding_rate_pct: float
+    funding_rate_pct: float | None
     long_short_ratio: float
     volume_4h_ratio: float
     taker_long_short_ratio: float
@@ -700,7 +702,7 @@ class PaperBot:
             share_key = f"{mode}_min_side_account_pct"
             share = fnum(config[share_key], DEFAULT_CONFIG[share_key])
             config[share_key] = share if 0 <= share <= 100 else DEFAULT_CONFIG[share_key]
-            for field in (threshold_field, "min_24h_pct", "max_24h_pct",
+            for field in (threshold_field, "funding_abs_max_pct", "min_24h_pct", "max_24h_pct",
                           "min_quote_volume_usdt", "max_quote_volume_usdt"):
                 key = f"{mode}_{field}"
                 value = fnum(config[key], DEFAULT_CONFIG[key])
@@ -1250,6 +1252,9 @@ class PaperBot:
         share_key = f"{mode}_min_side_account_pct"
         if share_key in patch and not 0 <= fnum(patch[share_key], -1) <= 100:
             raise ValueError(f"{label}账户占比门槛须为 0% 到 100% 之间的有效数字")
+        funding_key = f"{mode}_funding_abs_max_pct"
+        if funding_key in patch and fnum(patch[funding_key], -1) < 0:
+            raise ValueError(f"{label}资金费率绝对值上限须为非负的有效数字")
         limit_key = f"{mode}_ratio_limit"
         if limit_key in patch:
             limit = fnum(str(patch[limit_key]))
@@ -1396,7 +1401,7 @@ class PaperBot:
         top_account_ints = {f"{mode}_{field}" for mode in TOP_ACCOUNT_MODES for field in ("leverage", "ratio_limit")}
         for mode, (_, threshold_field) in TOP_ACCOUNT_MODES.items():
             allowed.update({f"{mode}_{field}": float for field in (
-                threshold_field, "min_side_account_pct", "ratio_limit", "min_24h_pct", "max_24h_pct",
+                threshold_field, "min_side_account_pct", "funding_abs_max_pct", "ratio_limit", "min_24h_pct", "max_24h_pct",
                 "min_quote_volume_usdt", "max_quote_volume_usdt", "margin_per_trade_usdt",
                 "leverage", "limit_offset_pct", "take_profit_roi_pct", "stop_loss_roi_pct",
             )})
@@ -1658,9 +1663,10 @@ class PaperBot:
             else:
                 signals = self.build_signals(tickers, open_sides)
                 top_account_requests = {}
+                funding_cache = {}
                 for mode in TOP_ACCOUNT_MODES:
                     signals.extend(self.build_top_account_signals(
-                        tickers, open_sides, mode, top_account_requests, unscanned=unscanned,
+                        tickers, open_sides, mode, top_account_requests, unscanned=unscanned, funding_cache=funding_cache,
                     ))
                 signals.extend(self.build_tradfi_signals(tickers, open_sides))
             with self.lock:
@@ -4359,10 +4365,29 @@ class PaperBot:
                 f"{detail}；第二关：{share_label} {share_pct.normalize():f}%，需 > {share_threshold:g}%，{share_result}",
                 latest)
 
+    def fetch_top_account_funding_rate(self, symbol: str) -> tuple[float | None, str]:
+        try:
+            premium = http_get_json_once(
+                self.config["market_base_url"], "/fapi/v1/premiumIndex", {"symbol": symbol}, timeout=2.5,
+            )
+        except urllib.error.HTTPError as exc:
+            return None, f"资金费率拉取失败：币安返回 HTTP {exc.code}"
+        except (OSError, http.client.HTTPException, ValueError, RuntimeError) as exc:
+            return None, f"资金费率拉取失败：{type(exc).__name__}"
+        if isinstance(premium, dict):
+            try:
+                rate_pct = float(Decimal(str(premium.get("lastFundingRate"))) * 100)
+                if math.isfinite(rate_pct):
+                    return rate_pct, ""
+            except (DecimalException, OverflowError, ValueError):
+                pass
+        return None, "资金费率数据不可用：lastFundingRate 缺失或无效"
+
     def build_top_account_signals(
         self, tickers: list[dict[str, Any]], open_sides: set[tuple[str, str]] | None, mode: str,
         request_cache: dict[tuple[str, int], tuple[list[Any], str]] | None = None,
         *, unscanned: dict[str, list[dict[str, Any]]] | None = None,
+        funding_cache: dict[str, tuple[float | None, str]] | None = None,
     ) -> list[Signal]:
         if not self.config[f"{mode}_enabled"]:
             return []
@@ -4374,6 +4399,7 @@ class PaperBot:
         volume_ceiling = self.config[f"{mode}_max_quote_volume_usdt"]
         threshold = self.config[f"{mode}_{threshold_field}"]
         share_threshold = self.config[f"{mode}_min_side_account_pct"]
+        max_funding = self.config[f"{mode}_funding_abs_max_pct"]
         ratio_limit = self.config[f"{mode}_ratio_limit"]
         order_side = self.execution_side(signal_side, mode)
         blocked = set(normalize_symbol_list(self.config.get("blocked_symbols", []),
@@ -4398,7 +4424,7 @@ class PaperBot:
         start = max(0, int(self.state.get("scan_count", 0)) - 1) * limit % len(candidates) if len(candidates) > limit else 0
         rotated = candidates[start:] + candidates[:start]
         if unscanned is not None:
-            detail = "已符合 24h 涨幅和成交额筛选，等待轮到该策略检查多空比与账户占比"
+            detail = "已符合 24h 涨幅和成交额筛选，等待轮到该策略检查多空比、账户占比与资金费率"
             for item in rotated[limit:]:
                 unscanned.setdefault(item["symbol"], []).append({
                     "symbol": item["symbol"], "signal_mode": mode, "side": signal_side,
@@ -4409,6 +4435,8 @@ class PaperBot:
                 })
         if request_cache is None:
             request_cache = {}
+        if funding_cache is None:
+            funding_cache = {}
         signals = []
         for item in rotated[:limit]:
             symbol = item["symbol"]
@@ -4418,15 +4446,27 @@ class PaperBot:
             rows, error = request_cache[cache_key]
             passed, detail, latest_ratio = ((False, error, 0.0) if error else
                                             self.top_account_ratio_check(rows, threshold, share_threshold, rising=rising))
+            funding = None
+            if passed:
+                if symbol not in funding_cache:
+                    funding_cache[symbol] = self.fetch_top_account_funding_rate(symbol)
+                funding, funding_error = funding_cache[symbol]
+                if funding is None:
+                    passed = False
+                    detail += f"；第三关：{funding_error}"
+                else:
+                    passed = abs(funding) <= max_funding
+                    result = "达标" if passed else "超出上限"
+                    detail += f"；第三关：资金费率 {funding:+}%，绝对值上限 {max_funding}%，{result}"
             reject = "" if passed else detail
-            direction = "5m 多空比与账户占比达标" if passed else "5m 妖币信号未通过"
+            direction = "妖币三项条件达标" if passed else "妖币信号未通过"
             reason = self.decision_summary(reject)
             signals.append(Signal(
                 symbol=symbol, side=signal_side, score=0, price=fnum(item["lastPrice"]),
                 quote_volume=fnum(item["quoteVolume"]), change_24h_pct=fnum(item["priceChangePercent"]),
                 change_4h_pct=0, change_1h_pct=0, short_move_pct=0, volume_ratio=0,
                 open_interest_usdt=0, open_interest_24h_pct=0, open_interest_4h_pct=0,
-                open_interest_1h_pct=0, funding_rate_pct=0,
+                open_interest_1h_pct=0, funding_rate_pct=funding,
                 long_short_ratio=latest_ratio,
                 volume_4h_ratio=0, taker_long_short_ratio=0, oi_volume_ratio=0,
                 signal_mode=mode, signal_heat_level="normal", market_regime_score=0,

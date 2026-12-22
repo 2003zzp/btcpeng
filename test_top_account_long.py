@@ -36,6 +36,7 @@ class TopAccountLongTest(unittest.TestCase):
         with (
             patch.object(server, "http_get_json_once", side_effect=market or self.market) as request,
             patch.object(server, "utc_now", return_value=now),
+            patch.object(self.bot, "fetch_top_account_funding_rate", return_value=(0.01, "")),
         ):
             result = self.bot.build_top_account_signals([self.ticker], set(), mode)
         return result, request
@@ -150,12 +151,67 @@ class TopAccountLongTest(unittest.TestCase):
         with (
             patch.object(server, "http_get_json_once", side_effect=self.short_market) as request,
             patch.object(server, "utc_now", return_value=now),
+            patch.object(self.bot, "fetch_top_account_funding_rate", return_value=(0.01, "")),
         ):
             long, = self.bot.build_top_account_signals([self.ticker], set(), "top_account_long", request_cache)
             short, = self.bot.build_top_account_signals([self.ticker], set(), "top_account_short", request_cache)
         request.assert_called_once()
         self.assertIn("降幅不足", long.reject_reason)
         self.assertEqual(short.reject_reason, "")
+
+    def test_funding_rate_is_a_separate_absolute_cap_for_each_mode(self):
+        long_key = "top_account_long_funding_abs_max_pct"
+        short_key = "top_account_short_funding_abs_max_pct"
+        self.assertEqual((self.bot.config[long_key], self.bot.config[short_key]), (1, 1))
+        self.bot.update_settings({"top_account_long_enabled": True, "top_account_short_enabled": True,
+                                  long_key: "1.5", short_key: "1"})
+        self.bot.config = self.bot.load_config()
+        self.assertEqual((self.bot.config[long_key], self.bot.config[short_key]), (1.5, 1))
+        now = server.datetime.fromtimestamp(self.now / 1000, server.timezone.utc)
+        for raw, long_passed, short_passed in (("0.01", True, True), ("-0.01", True, True),
+                                               ("0.015", True, False), ("-0.015", True, False),
+                                               ("-0.01501", False, False), ("NaN", False, False),
+                                               (None, False, False), (TimeoutError(), False, False)):
+            with self.subTest(raw=raw):
+                def market(base, path, params, timeout):
+                    if path == "/fapi/v1/premiumIndex":
+                        self.assertEqual(params, {"symbol": self.ticker["symbol"]})
+                        if isinstance(raw, Exception):
+                            raise raw
+                        return {"lastFundingRate": raw}
+                    source = self.market if params["limit"] == 30 else self.short_market
+                    return source(base, path, params, timeout)
+
+                with (patch.object(server, "http_get_json_once", side_effect=market) as request,
+                      patch.object(server, "utc_now", return_value=now)):
+                    cache = {}
+                    for mode, passed in (("top_account_long", long_passed), ("top_account_short", short_passed)):
+                        signal, = self.bot.build_top_account_signals([self.ticker], set(), mode, funding_cache=cache)
+                        self.assertEqual(not signal.reject_reason, passed)
+                        self.assertIn("资金费率", signal.analyzer_reason)
+                        if not passed:
+                            self.assertIn("资金费率", signal.reject_reason)
+                        if raw is None or raw == "NaN" or isinstance(raw, Exception):
+                            self.assertIsNone(signal.funding_rate_pct)
+                        else:
+                            self.assertAlmostEqual(signal.funding_rate_pct, float(raw) * 100)
+                    self.assertEqual(sum(call.args[1] == "/fapi/v1/premiumIndex" for call in request.call_args_list), 1)
+        for invalid in ("-0.01", "nan"):
+            with self.assertRaisesRegex(ValueError, "资金费率"):
+                self.bot.update_settings({short_key: invalid})
+
+    def test_funding_rate_is_not_requested_when_either_existing_gate_fails(self):
+        self.enable()
+        now = server.datetime.fromtimestamp(self.now / 1000, server.timezone.utc)
+        with (patch.object(server, "http_get_json_once", side_effect=self.market) as request,
+              patch.object(server, "utc_now", return_value=now)):
+            self.bot.update_settings({"top_account_long_min_drop_pct": 99})
+            signal, = self.bot.build_top_account_signals([self.ticker], set(), "top_account_long")
+            self.assertIn("降幅不足", signal.reject_reason)
+            self.bot.update_settings({"top_account_long_min_drop_pct": 30, "top_account_long_min_side_account_pct": 90})
+            signal, = self.bot.build_top_account_signals([self.ticker], set(), "top_account_long")
+            self.assertIn("占比", signal.reject_reason)
+            self.assertEqual([call.args[1] for call in request.call_args_list], ["/futures/data/topLongShortAccountRatio"] * 2)
 
     def test_scan_displays_eligible_other_mode_without_evaluating_it_outside_budget(self):
         self.bot.update_settings({

@@ -506,6 +506,10 @@
               大户空仓账户占比门槛 (%)
               <input name="top_account_long_min_side_account_pct" type="number" step="any" />
             </label>
+            <label title="多空比和账户占比达标后检查；正负资金费率取绝对值，超过上限才拦截。">
+              妖币做多资金费率绝对值上限 (%)
+              <input name="top_account_long_funding_abs_max_pct" type="number" min="0" step="any" />
+            </label>
             <label>
               妖币 24h 涨幅下限 (%)
               <input name="top_account_long_min_24h_pct" type="number" step="any" />
@@ -542,6 +546,10 @@
             <label title="多空比涨幅达标后检查；最新 5m 大户多仓账户占比须严格大于门槛。">
               大户多仓账户占比门槛 (%)
               <input name="top_account_short_min_side_account_pct" type="number" step="any" />
+            </label>
+            <label title="多空比和账户占比达标后检查；正负资金费率取绝对值，超过上限才拦截。">
+              妖币做空资金费率绝对值上限 (%)
+              <input name="top_account_short_funding_abs_max_pct" type="number" min="0" step="any" />
             </label>
             <label>
               妖币做空 24h 涨幅下限 (%)

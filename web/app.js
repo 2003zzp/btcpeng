@@ -1055,7 +1055,7 @@ function renderCandidates(rows) {
           <td class="${signedClass(row.open_interest_4h_pct)}">${signedPct(row.open_interest_4h_pct)}</td>
           <td class="${signedClass(row.open_interest_1h_pct)}">${signedPct(row.open_interest_1h_pct)}</td>
           <td>${Number(row.volume_4h_ratio || row.volume_ratio || 0).toFixed(1)}x</td>
-          <td class="${signedClass(row.funding_rate_pct)}">${signedPct(row.funding_rate_pct)}</td>
+          <td class="${signedClass(row.funding_rate_pct)}">${row.funding_rate_pct == null ? "-" : signedPct(row.funding_rate_pct)}</td>
           <td>${Number(row.long_short_ratio || 0).toFixed(2)}</td>
           <td>${Number(row.taker_long_short_ratio || 0).toFixed(2)}</td>
           <td>${Number(row.oi_volume_ratio || 0).toFixed(1)}</td>
