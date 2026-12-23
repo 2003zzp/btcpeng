@@ -310,6 +310,64 @@ class TopAccountLongTest(unittest.TestCase):
         self.assertEqual((entry["side"], entry["limit_price"], entry["stop_price"], entry["take_profit"]),
                          ("LONG", "190", "184.3", "199.5"))
         self.assertTrue(entry["reverse_order"])
+
+    def test_short_historical_low_distance_is_an_independent_setting(self):
+        mode = "top_account_short"
+        key = f"{mode}_min_historical_low_distance_pct"
+        self.assertEqual(self.bot.config[key], 60)
+        self.bot.update_settings({key: "72.5"})
+        self.assertEqual(self.bot.load_config()[key], 72.5)
+        for invalid in ("-1", "100.1", "nan"):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "历史低价距离"):
+                self.bot.update_settings({key: invalid})
+
+    def test_short_historical_low_check_runs_at_final_gate_only_for_actual_short(self):
+        mode = "top_account_short"
+        self.bot.update_settings({f"{mode}_enabled": True,
+                                  f"{mode}_min_historical_low_distance_pct": 60})
+        signal = self.evaluate(self.short_market, mode=mode)[0][0]
+        signal.price = 1.2
+        info = {"symbol": signal.symbol, "baseAsset": "FIGHT", "underlyingType": "COIN",
+                "contractType": "PERPETUAL"}
+        self.bot.get_exchange_symbols = Mock(return_value={signal.symbol: info})
+        self.bot.get_market_exchange_symbols = self.bot.get_exchange_symbols
+        self.bot.coingecko_historical_low = Mock(return_value=({"price": 0.6, "id": "fight"}, ""))
+        self.bot.latest_contract_price = Mock(return_value=1.2)
+        self.bot.exchange_open_position = Mock(return_value={"entry_order_id": 1, "side": "SHORT", "margin_usdt": 3})
+        self.bot.publish_square_open_position_async = Mock()
+        self.bot.mark_signal_review_opened = Mock()
+
+        self.assertEqual(self.bot.open_from_signals([signal]), 0)
+        self.assertIn("历史低点过近 50.0%/60.0%", signal.reject_reason)
+        self.bot.coingecko_historical_low.assert_called_once_with(info)
+        self.bot.exchange_open_position.assert_not_called()
+
+        self.bot.config[f"{mode}_reverse_orders_enabled"] = True
+        signal = self.evaluate(self.short_market, mode=mode)[0][0]
+        self.bot.coingecko_historical_low.reset_mock()
+        self.assertEqual(self.bot.open_from_signals([signal]), 1)
+        self.bot.coingecko_historical_low.assert_not_called()
+
+    def test_short_historical_low_check_is_fail_open_and_zero_disables_it(self):
+        mode = "top_account_short"
+        self.bot.update_settings({f"{mode}_enabled": True, f"{mode}_min_historical_low_distance_pct": 60})
+        signal = self.evaluate(self.short_market, mode=mode)[0][0]
+        info = {"symbol": signal.symbol, "baseAsset": "FIGHT", "underlyingType": "COIN",
+                "contractType": "PERPETUAL"}
+        self.bot.get_exchange_symbols = Mock(return_value={signal.symbol: info})
+        self.bot.get_market_exchange_symbols = self.bot.get_exchange_symbols
+        self.bot.coingecko_historical_low = Mock(return_value=(None, "接口超时"))
+        self.bot.exchange_open_position = Mock(return_value={"entry_order_id": 1, "side": "SHORT", "margin_usdt": 3})
+        self.bot.publish_square_open_position_async = Mock()
+        self.bot.mark_signal_review_opened = Mock()
+        self.assertEqual(self.bot.open_from_signals([signal]), 1)
+        self.assertIn("历史低价检查跳过：接口超时", " ".join(signal.decision_steps))
+
+        self.bot.config[f"{mode}_min_historical_low_distance_pct"] = 0
+        signal = self.evaluate(self.short_market, mode=mode)[0][0]
+        self.bot.coingecko_historical_low.reset_mock()
+        self.assertEqual(self.bot.open_from_signals([signal]), 1)
+        self.bot.coingecko_historical_low.assert_not_called()
         self.assertNotEqual(self.bot.signal_review_id(1, signal.symbol, mode),
                             self.bot.signal_review_id(1, signal.symbol, "top_account_long"))
 

@@ -125,6 +125,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "top_account_short_min_rise_pct": 20.0,
     "top_account_short_min_side_account_pct": 50.0,
     "top_account_short_funding_abs_max_pct": 1.0,
+    "top_account_short_min_historical_low_distance_pct": 60.0,
     "top_account_short_min_24h_pct": 0.0,
     "top_account_short_max_24h_pct": 200.0,
     "top_account_short_min_quote_volume_usdt": 5_000_000.0,
@@ -702,6 +703,12 @@ class PaperBot:
             share_key = f"{mode}_min_side_account_pct"
             share = fnum(config[share_key], DEFAULT_CONFIG[share_key])
             config[share_key] = share if 0 <= share <= 100 else DEFAULT_CONFIG[share_key]
+            if mode == "top_account_short":
+                low_key = f"{mode}_min_historical_low_distance_pct"
+                low_distance = fnum(config[low_key], DEFAULT_CONFIG[low_key])
+                config[low_key] = (
+                    low_distance if 0 <= low_distance <= 100 else DEFAULT_CONFIG[low_key]
+                )
             for field in (threshold_field, "funding_abs_max_pct", "min_24h_pct", "max_24h_pct",
                           "min_quote_volume_usdt", "max_quote_volume_usdt"):
                 key = f"{mode}_{field}"
@@ -1252,6 +1259,10 @@ class PaperBot:
         share_key = f"{mode}_min_side_account_pct"
         if share_key in patch and not 0 <= fnum(patch[share_key], -1) <= 100:
             raise ValueError(f"{label}账户占比门槛须为 0% 到 100% 之间的有效数字")
+        if mode == "top_account_short":
+            low_key = f"{mode}_min_historical_low_distance_pct"
+            if low_key in patch and not 0 <= fnum(patch[low_key], -1) <= 100:
+                raise ValueError(f"{label}历史低价距离须为 0% 到 100% 之间的有效数字")
         funding_key = f"{mode}_funding_abs_max_pct"
         if funding_key in patch and fnum(patch[funding_key], -1) < 0:
             raise ValueError(f"{label}资金费率绝对值上限须为非负的有效数字")
@@ -1405,6 +1416,8 @@ class PaperBot:
                 "min_quote_volume_usdt", "max_quote_volume_usdt", "margin_per_trade_usdt",
                 "leverage", "limit_offset_pct", "take_profit_roi_pct", "stop_loss_roi_pct",
             )})
+            if mode == "top_account_short":
+                allowed[f"{mode}_min_historical_low_distance_pct"] = float
             allowed.update({f"{mode}_{field}": str for field in ("enabled", "reverse_orders_enabled", "entry_type")})
         with self.lock:
             shared_min = float(patch.get("shared_pool_24h_min_pct", self.config["shared_pool_24h_min_pct"]))
@@ -5433,35 +5446,42 @@ class PaperBot:
             raise ValueError("合约最新价无效")
         return price
 
-    def old_rebound_historical_low_reject_reason(self, signal: Signal, symbol_info: dict[str, Any]) -> str:
-        threshold = float(self.config.get("old_rebound_short_min_historical_low_distance_pct", 25.0))
+    def historical_low_reject_reason(
+        self, signal: Signal, symbol_info: dict[str, Any], threshold: float, strategy_label: str,
+    ) -> str:
         if threshold <= 0:
             return ""
         low_data, reason = self.coingecko_historical_low(symbol_info)
         if low_data is None:
-            signal.decision_steps.append(f"历史低价检查跳过：{reason}")
+            signal.decision_steps.append(f"{strategy_label}历史低价检查跳过：{reason}")
             return ""
         try:
             current_price = self.latest_contract_price(signal.symbol)
         except Exception as exc:
-            signal.decision_steps.append(f"历史低价检查跳过：合约最新价请求失败 {type(exc).__name__}")
+            signal.decision_steps.append(
+                f"{strategy_label}历史低价检查跳过：合约最新价请求失败 {type(exc).__name__}"
+            )
             return ""
         if current_price is None or current_price <= 0 or not math.isfinite(current_price):
-            signal.decision_steps.append("历史低价检查跳过：合约最新价无效")
+            signal.decision_steps.append(f"{strategy_label}历史低价检查跳过：合约最新价无效")
             return ""
         low = fnum(low_data.get("price"))
         if low <= 0 or not math.isfinite(low):
-            signal.decision_steps.append("历史低价检查跳过：CoinGecko历史低价无效")
+            signal.decision_steps.append(f"{strategy_label}历史低价检查跳过：CoinGecko历史低价无效")
             return ""
         distance = max(0.0, (current_price - low) / current_price * 100)
         signal.decision_steps.append(
-            f"CoinGecko按代码匹配 {low_data.get('id') or 'ID未知'}，历史低价："
+            f"{strategy_label}CoinGecko按代码匹配 {low_data.get('id') or 'ID未知'}，历史低价："
             f"{low:.10g} USD（{low_data.get('date') or '日期未知'}），"
             f"合约最新价 {current_price:.10g} USDT，距低点 {distance:.1f}%/{threshold:.1f}%"
         )
         if distance <= threshold:
-            return f"老币距CoinGecko历史低点过近 {distance:.1f}%/{threshold:.1f}%，禁止开空"
+            return f"{strategy_label}距CoinGecko历史低点过近 {distance:.1f}%/{threshold:.1f}%，禁止开空"
         return ""
+
+    def old_rebound_historical_low_reject_reason(self, signal: Signal, symbol_info: dict[str, Any]) -> str:
+        threshold = float(self.config.get("old_rebound_short_min_historical_low_distance_pct", 25.0))
+        return self.historical_low_reject_reason(signal, symbol_info, threshold, "老币")
 
     def open_pre_start_dual(self, signal: Signal, symbol_info: dict[str, Any]) -> int:
         with self.limit_entry_lock:
@@ -5641,6 +5661,17 @@ class PaperBot:
                     reason = self.old_rebound_historical_low_reject_reason(signal, market_symbol_info)
                 except Exception as exc:
                     signal.decision_steps.append(f"历史低价检查跳过：检查异常 {type(exc).__name__}")
+                    reason = ""
+                if reason:
+                    self.update_signal_decision(signal, reason)
+                    self.event("risk", f"{signal.symbol} {reason}")
+                    continue
+            if signal.signal_mode == "top_account_short" and execution_side == "SHORT":
+                threshold = float(self.config.get("top_account_short_min_historical_low_distance_pct", 60.0))
+                try:
+                    reason = self.historical_low_reject_reason(signal, market_symbol_info, threshold, "妖币做空")
+                except Exception as exc:
+                    signal.decision_steps.append(f"妖币做空历史低价检查跳过：检查异常 {type(exc).__name__}")
                     reason = ""
                 if reason:
                     self.update_signal_decision(signal, reason)
