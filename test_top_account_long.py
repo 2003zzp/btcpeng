@@ -143,6 +143,71 @@ class TopAccountLongTest(unittest.TestCase):
         self.bot.update_settings({f"{mode}_min_rise_pct": 20.01})
         self.assertIn("涨幅不足", self.evaluate(exact, mode=mode)[0][0].reject_reason)
 
+    def test_short_ratio_rise_or_latest_long_account_rise_can_pass_first_gate(self):
+        mode = "top_account_short"
+        self.bot.update_settings({f"{mode}_enabled": True, f"{mode}_min_rise_pct": 20,
+                                  f"{mode}_min_long_account_rise_pct": 8})
+        rows = self.short_market(None, "/futures/data/topLongShortAccountRatio", {"symbol": "FIGHTUSDT", "period": "5m", "limit": 20}, 2.5)
+        rows[0].update(longShortRatio="1.05", longAccount="0.54", shortAccount="0.46")
+        rows[1].update(longShortRatio="1.00", longAccount="0.50", shortAccount="0.50")
+        rows[2].update(longAccount="0.35", shortAccount="0.65")
+        rows[3].update(longAccount="0.38", shortAccount="0.62")
+
+        signal, = self.evaluate(lambda *args, **kwargs: rows, mode=mode)[0]
+        self.assertEqual(signal.reject_reason, "")
+        self.assertIn("多空比涨幅不足", signal.analyzer_reason)
+        self.assertIn("最新多仓账户占比较上一根上涨 8.00%", signal.analyzer_reason)
+
+    def test_short_first_gate_fails_when_both_ratio_and_account_rises_miss_threshold(self):
+        mode = "top_account_short"
+        self.bot.update_settings({f"{mode}_enabled": True, f"{mode}_min_rise_pct": 20,
+                                  f"{mode}_min_long_account_rise_pct": 8})
+        rows = self.short_market(None, "/futures/data/topLongShortAccountRatio", {"symbol": "FIGHTUSDT", "period": "5m", "limit": 20}, 2.5)
+        rows[0].update(longShortRatio="1.05", longAccount="0.535", shortAccount="0.465")
+        rows[1].update(longShortRatio="1.00", longAccount="0.50", shortAccount="0.50")
+
+        signal, = self.evaluate(lambda *args, **kwargs: rows, mode=mode)[0]
+        self.assertIn("两项均未达标", signal.reject_reason)
+        self.assertIn("7.00%", signal.reject_reason)
+
+    def test_short_long_account_rise_threshold_saves_and_is_inclusive(self):
+        mode = "top_account_short"
+        key = f"{mode}_min_long_account_rise_pct"
+        self.assertEqual(self.bot.config[key], 8)
+        self.bot.update_settings({f"{mode}_enabled": True, f"{mode}_min_rise_pct": 50, key: 8})
+        self.assertEqual(self.bot.load_config()[key], 8)
+
+        def exactly_eight(*args, **kwargs):
+            rows = self.short_market(*args, **kwargs)
+            rows[0].update(longShortRatio="1.05", longAccount="0.54", shortAccount="0.46")
+            rows[1].update(longShortRatio="1.00", longAccount="0.50", shortAccount="0.50")
+            return rows
+
+        self.assertEqual(self.evaluate(exactly_eight, mode=mode)[0][0].reject_reason, "")
+        self.bot.update_settings({key: 8.01})
+        self.assertIn("两项均未达标", self.evaluate(exactly_eight, mode=mode)[0][0].reject_reason)
+
+        for invalid in ("-0.01", "NaN"):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "账户占比涨幅"):
+                self.bot.update_settings({key: invalid})
+
+    def test_short_long_account_rise_uses_adjacent_rows_and_reports_missing_values(self):
+        mode = "top_account_short"
+        self.bot.update_settings({f"{mode}_enabled": True, f"{mode}_min_rise_pct": 50,
+                                  f"{mode}_min_long_account_rise_pct": 8})
+        rows = self.short_market(None, "/futures/data/topLongShortAccountRatio", {"symbol": "FIGHTUSDT", "period": "5m", "limit": 20}, 2.5)
+        rows[0].update(longShortRatio="1.05", longAccount="0.54", shortAccount="0.46")
+        rows[1].update(longShortRatio="1.00", longAccount="0.50", shortAccount="0.50")
+        rows[2].update(longAccount="0.10", shortAccount="0.90")
+
+        signal, = self.evaluate(lambda *args, **kwargs: rows, mode=mode)[0]
+        self.assertEqual(signal.reject_reason, "")
+        self.assertIn("8.00%", signal.analyzer_reason)
+
+        rows[1].pop("longAccount")
+        signal, = self.evaluate(lambda *args, **kwargs: rows, mode=mode)[0]
+        self.assertIn("涨幅数据无效", signal.reject_reason)
+
     def test_long_and_short_share_one_request_for_the_same_symbol_and_history_count(self):
         self.enable()
         self.bot.update_settings({"top_account_short_enabled": True, "top_account_long_ratio_limit": 20})

@@ -123,6 +123,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "top_account_short_reverse_orders_enabled": False,
     "top_account_short_ratio_limit": 20,
     "top_account_short_min_rise_pct": 20.0,
+    "top_account_short_min_long_account_rise_pct": 8.0,
     "top_account_short_min_side_account_pct": 50.0,
     "top_account_short_funding_abs_max_pct": 1.0,
     "top_account_short_min_historical_low_distance_pct": 60.0,
@@ -704,6 +705,11 @@ class PaperBot:
             share = fnum(config[share_key], DEFAULT_CONFIG[share_key])
             config[share_key] = share if 0 <= share <= 100 else DEFAULT_CONFIG[share_key]
             if mode == "top_account_short":
+                rise_key = f"{mode}_min_long_account_rise_pct"
+                rise_threshold = fnum(config[rise_key], DEFAULT_CONFIG[rise_key])
+                config[rise_key] = (
+                    rise_threshold if rise_threshold >= 0 else DEFAULT_CONFIG[rise_key]
+                )
                 low_key = f"{mode}_min_historical_low_distance_pct"
                 low_distance = fnum(config[low_key], DEFAULT_CONFIG[low_key])
                 config[low_key] = (
@@ -1260,6 +1266,9 @@ class PaperBot:
         if share_key in patch and not 0 <= fnum(patch[share_key], -1) <= 100:
             raise ValueError(f"{label}账户占比门槛须为 0% 到 100% 之间的有效数字")
         if mode == "top_account_short":
+            rise_key = f"{mode}_min_long_account_rise_pct"
+            if rise_key in patch and fnum(patch[rise_key], -1) < 0:
+                raise ValueError(f"{label}账户占比涨幅门槛须为非负的有效数字")
             low_key = f"{mode}_min_historical_low_distance_pct"
             if low_key in patch and not 0 <= fnum(patch[low_key], -1) <= 100:
                 raise ValueError(f"{label}历史低价距离须为 0% 到 100% 之间的有效数字")
@@ -1417,6 +1426,7 @@ class PaperBot:
                 "leverage", "limit_offset_pct", "take_profit_roi_pct", "stop_loss_roi_pct",
             )})
             if mode == "top_account_short":
+                allowed[f"{mode}_min_long_account_rise_pct"] = float
                 allowed[f"{mode}_min_historical_low_distance_pct"] = float
             allowed.update({f"{mode}_{field}": str for field in ("enabled", "reverse_orders_enabled", "entry_type")})
         with self.lock:
@@ -4312,6 +4322,7 @@ class PaperBot:
 
     def top_account_ratio_check(
         self, rows: list[Any], threshold: float, share_threshold: float, *, rising: bool,
+        long_account_rise_threshold: float | None = None,
     ) -> tuple[bool, str, float]:
         label = "5m 大户账户多空比"
         series = []
@@ -4346,21 +4357,57 @@ class PaperBot:
         select_baseline = min if rising else max
         baseline = Decimal(str(select_baseline(historical, default=0)))
         if baseline <= 0:
-            return False, f"{label}拉取成功，但前 {history_count} 条没有正数基准，无法计算{change_label}", latest
-        change = Decimal(str(latest)) - baseline
-        change_times_100 = (change if rising else -change) * 100
-        change_pct = change_times_100 / baseline
-        required = baseline * Decimal(str(threshold))
-        if rising:
-            passed = change_times_100 > 0 and change_times_100 >= required
+            ratio_passed = False
+            ratio_detail = f"{label}拉取成功，但前 {history_count} 条没有正数基准，无法计算{change_label}"
         else:
-            passed = change_times_100 > required
-        outcome = f"拉取成功，{change_label}达标" if passed else f"拉取成功，但多空比{change_label}不足"
-        extreme = "最低" if rising else "最高"
-        detail = (f"{label}{outcome}：前 {history_count} 条{extreme} {baseline:g} → 最新 {latest:g}，"
-                  f"{change_label} {change_pct:.2f}%，需 {'≥' if rising else '>'} {threshold:g}%")
-        if not passed:
-            return False, detail, latest
+            change = Decimal(str(latest)) - baseline
+            change_times_100 = (change if rising else -change) * 100
+            change_pct = change_times_100 / baseline
+            required = baseline * Decimal(str(threshold))
+            if rising:
+                ratio_passed = change_times_100 > 0 and change_times_100 >= required
+            else:
+                ratio_passed = change_times_100 > required
+            outcome = f"拉取成功，{change_label}达标" if ratio_passed else f"拉取成功，但多空比{change_label}不足"
+            extreme = "最低" if rising else "最高"
+            ratio_detail = (f"{label}{outcome}：前 {history_count} 条{extreme} {baseline:g} → 最新 {latest:g}，"
+                            f"{change_label} {change_pct:.2f}%，需 {'≥' if rising else '>'} {threshold:g}%")
+
+        if rising and long_account_rise_threshold is not None:
+            if not ratio_passed:
+                previous_row = series[-2][2]
+                account_label = "最新多仓账户占比较上一根"
+                try:
+                    previous_share = Decimal(str(previous_row["longAccount"]))
+                    latest_share = Decimal(str(latest_row["longAccount"]))
+                except (KeyError, DecimalException):
+                    previous_share = latest_share = Decimal("NaN")
+                if (not previous_share.is_finite() or not latest_share.is_finite()
+                        or not 0 <= previous_share <= 1 or not 0 <= latest_share <= 1):
+                    return (False,
+                            f"{ratio_detail}；另一个入场条件：{account_label}涨幅数据无效，无法判断",
+                            latest)
+                if previous_share <= 0:
+                    return (False,
+                            f"{ratio_detail}；另一个入场条件：{account_label}上一根为 0，无法计算涨幅",
+                            latest)
+                account_rise = (latest_share - previous_share) * 100 / previous_share
+                account_passed = (account_rise > 0
+                                  and account_rise >= Decimal(str(long_account_rise_threshold)))
+                account_result = "达标" if account_passed else "未达标"
+                account_detail = (
+                    f"{account_label}上涨 {account_rise:.2f}%，"
+                    f"门槛 ≥ {long_account_rise_threshold:g}%，{account_result}"
+                )
+                if not account_passed:
+                    return False, f"{ratio_detail}；二选一条件：{account_detail}，两项均未达标", latest
+                ratio_passed = True
+                ratio_detail = f"{ratio_detail}；二选一条件：{account_detail}"
+            else:
+                ratio_detail = f"{ratio_detail}；二选一条件：多空比涨幅已达标"
+
+        if not ratio_passed:
+            return False, ratio_detail, latest
 
         share_field, share_label = (
             ("longAccount", "大户多仓账户占比") if rising else ("shortAccount", "大户空仓账户占比")
@@ -4370,12 +4417,12 @@ class PaperBot:
         except (KeyError, InvalidOperation):
             share = Decimal("NaN")
         if not share.is_finite() or not 0 <= share <= 1:
-            return False, f"{detail}；第二关：{share_label}不可用，最新一条 {share_field} 缺失或无效", latest
+            return False, f"{ratio_detail}；第二关：{share_label}不可用，最新一条 {share_field} 缺失或无效", latest
         share_pct = share * 100
         share_passed = share_pct > Decimal(str(share_threshold))
         share_result = "达标" if share_passed else "未达标"
         return (share_passed,
-                f"{detail}；第二关：{share_label} {share_pct.normalize():f}%，需 > {share_threshold:g}%，{share_result}",
+                f"{ratio_detail}；第二关：{share_label} {share_pct.normalize():f}%，需 > {share_threshold:g}%，{share_result}",
                 latest)
 
     def fetch_top_account_funding_rate(self, symbol: str) -> tuple[float | None, str]:
@@ -4414,6 +4461,9 @@ class PaperBot:
         share_threshold = self.config[f"{mode}_min_side_account_pct"]
         max_funding = self.config[f"{mode}_funding_abs_max_pct"]
         ratio_limit = self.config[f"{mode}_ratio_limit"]
+        long_account_rise_threshold = (
+            self.config["top_account_short_min_long_account_rise_pct"] if rising else None
+        )
         order_side = self.execution_side(signal_side, mode)
         blocked = set(normalize_symbol_list(self.config.get("blocked_symbols", []),
                                             str(self.config.get("quote_asset", "USDT"))))
@@ -4458,7 +4508,10 @@ class PaperBot:
                 request_cache[cache_key] = self.fetch_top_account_ratio_rows(symbol, ratio_limit)
             rows, error = request_cache[cache_key]
             passed, detail, latest_ratio = ((False, error, 0.0) if error else
-                                            self.top_account_ratio_check(rows, threshold, share_threshold, rising=rising))
+                                            self.top_account_ratio_check(
+                                                rows, threshold, share_threshold, rising=rising,
+                                                long_account_rise_threshold=long_account_rise_threshold,
+                                            ))
             funding = None
             if passed:
                 if symbol not in funding_cache:

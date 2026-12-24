@@ -543,6 +543,10 @@
               大户账户多空比涨幅门槛 (%)
               <input name="top_account_short_min_rise_pct" type="number" min="0" step="any" />
             </label>
+            <label title="与大户账户多空比涨幅门槛为二选一：最新一条 longAccount 相对上一条上涨达到此值，也通过第一关。">
+              最新多仓账户占比较上一根上涨门槛 (%)
+              <input name="top_account_short_min_long_account_rise_pct" type="number" min="0" step="any" />
+            </label>
             <label title="多空比涨幅达标后检查；最新 5m 大户多仓账户占比须严格大于门槛。">
               大户多仓账户占比门槛 (%)
               <input name="top_account_short_min_side_account_pct" type="number" step="any" />
